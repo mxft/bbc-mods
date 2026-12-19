@@ -2092,6 +2092,14 @@ fn register_switches() {
     });
     register(Switch {
         group: "Intimacy",
+        key: "intimacy.club_happy_ending",
+        label: "Jack of Hearts VIP Happy Ending (Jason)",
+        help: "When Jason is in a native Jack of Hearts VIP private dance with a dancer, show a prompt to add a VISF Happy Ending (+$250).",
+        get: strip_club::patron_enabled,
+        set: strip_club::set_patron_enabled,
+    });
+    register(Switch {
+        group: "Intimacy",
         key: "intimacy.mandy_sink",
         label: "Mandy Sink Mission Hook",
         help: "Offer to stay with Mandy after fixing her sink (COM_KBOS_NEIGHB) instead of Jason rejecting her.",
