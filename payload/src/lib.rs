@@ -134,6 +134,38 @@ pub unsafe extern "C" fn bbc_sdk_register_choice(
     bbc_mods::switches::register_c_choice(group, key, label, help, values, get, set);
 }
 
+/// Registers a numeric slider in Pause Menu > Mod Settings (persisted in `mods.ini`).
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bbc_sdk_register_slider(
+    group: *const c_char,
+    key: *const c_char,
+    label: *const c_char,
+    help: *const c_char,
+    min: i32,
+    max: i32,
+    step: i32,
+    suffix: *const c_char,
+    has_legacy_on: bool,
+    legacy_on: i32,
+    get: extern "C" fn() -> i32,
+    set: extern "C" fn(i32),
+) {
+    let (Some(group), Some(key), Some(label), Some(help), Some(suffix)) = (
+        leak_cstr(group),
+        leak_cstr(key),
+        leak_cstr(label),
+        leak_cstr(help),
+        leak_cstr(suffix),
+    ) else {
+        return;
+    };
+    let legacy_on = has_legacy_on.then_some(legacy_on);
+    bbc_mods::switches::register_c_slider(
+        group, key, label, help, min, max, step, suffix, legacy_on, get, set,
+    );
+}
+
 /// Logs an info line from a plugin DLL into `logs/bbc-mods.log`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bbc_sdk_log(utf8_ptr: *const u8, utf8_len: usize) {

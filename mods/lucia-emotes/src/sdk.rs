@@ -37,12 +37,27 @@ type FnRegisterChoice = unsafe extern "C" fn(
     extern "C" fn() -> usize,
     extern "C" fn(usize),
 );
+type FnRegisterSlider = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    i32,
+    i32,
+    i32,
+    *const c_char,
+    bool,
+    i32,
+    extern "C" fn() -> i32,
+    extern "C" fn(i32),
+);
 type FnLog = unsafe extern "C" fn(*const u8, usize);
 
 struct SdkFns {
     set_label: Option<FnSetDynamicLabel>,
     register_switch: Option<FnRegisterSwitch>,
     register_choice: Option<FnRegisterChoice>,
+    register_slider: Option<FnRegisterSlider>,
     log: Option<FnLog>,
 }
 
@@ -60,6 +75,7 @@ pub fn init(tls_index: u32) -> bool {
                 set_label: None,
                 register_switch: None,
                 register_choice: None,
+                register_slider: None,
                 log: None,
             };
         }
@@ -68,6 +84,7 @@ pub fn init(tls_index: u32) -> bool {
             set_label: get(b"bbc_sdk_set_dynamic_label\0").map(|f| std::mem::transmute(f)),
             register_switch: get(b"bbc_sdk_register_switch\0").map(|f| std::mem::transmute(f)),
             register_choice: get(b"bbc_sdk_register_choice\0").map(|f| std::mem::transmute(f)),
+            register_slider: get(b"bbc_sdk_register_slider\0").map(|f| std::mem::transmute(f)),
             log: get(b"bbc_sdk_log\0").map(|f| std::mem::transmute(f)),
         }
     });
@@ -200,4 +217,52 @@ pub fn register_choice(
         return;
     };
     unsafe { f(g.as_ptr(), k.as_ptr(), l.as_ptr(), h.as_ptr(), values, get, set) };
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn register_slider(
+    group: &str,
+    key: &str,
+    label: &str,
+    help: &str,
+    min: i32,
+    max: i32,
+    step: i32,
+    suffix: &str,
+    legacy_on: Option<i32>,
+    get: extern "C" fn() -> i32,
+    set: extern "C" fn(i32),
+) {
+    let Some(f) = SDK.get().and_then(|s| s.register_slider) else {
+        return;
+    };
+    let (Ok(g), Ok(k), Ok(l), Ok(h), Ok(sfx)) = (
+        CString::new(group),
+        CString::new(key),
+        CString::new(label),
+        CString::new(help),
+        CString::new(suffix),
+    ) else {
+        return;
+    };
+    let (has_legacy_on, legacy_on) = match legacy_on {
+        Some(v) => (true, v),
+        None => (false, 0),
+    };
+    unsafe {
+        f(
+            g.as_ptr(),
+            k.as_ptr(),
+            l.as_ptr(),
+            h.as_ptr(),
+            min,
+            max,
+            step,
+            sfx.as_ptr(),
+            has_legacy_on,
+            legacy_on,
+            get,
+            set,
+        )
+    };
 }

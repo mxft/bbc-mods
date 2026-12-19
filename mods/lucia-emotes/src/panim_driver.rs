@@ -818,7 +818,8 @@ unsafe fn rebuild_object_matrices_range(skel: usize, start_bone: i32, end_bone: 
 }
 
 unsafe fn apply_jiggle_physics(skel: usize, st: &mut SoloState) {
-    if !config::panim_jiggle_enabled() {
+    let strength = config::panim_jiggle_strength() as f32 * 0.01;
+    if strength <= 0.0 {
         return;
     }
     let (Some(pose_buf), Some(total_bones), Some(active_slots)) = (
@@ -900,9 +901,11 @@ unsafe fn apply_jiggle_physics(skel: usize, st: &mut SoloState) {
         } else {
             (st.jiggle.breast_full[side].x, st.jiggle.breast_mid[side].x)
         };
-        let dq_full = Quat::from_axis_angle(axis_z, (x_full.x * 8.5).clamp(-0.32, 0.32))
-            .mul(Quat::from_axis_angle(axis_x, (x_full.z * 7.0).clamp(-0.24, 0.24)));
-        let dq_mid = Quat::from_axis_angle(axis_z, (x_mid.x * 7.0).clamp(-0.25, 0.25));
+        let x_full = x_full.scale(strength);
+        let x_mid = x_mid.scale(strength);
+        let dq_full = Quat::from_axis_angle(axis_z, (x_full.x * 8.5).clamp(-0.32 * strength, 0.32 * strength))
+            .mul(Quat::from_axis_angle(axis_x, (x_full.z * 7.0).clamp(-0.24 * strength, 0.24 * strength)));
+        let dq_mid = Quat::from_axis_angle(axis_z, (x_mid.x * 7.0).clamp(-0.25 * strength, 0.25 * strength));
         write_local_rot_trans(rig.full, dq_full, x_full.scale(0.45));
         write_local_rot_trans(rig.mid, dq_mid, x_mid.scale(0.35));
     }
@@ -925,11 +928,13 @@ unsafe fn apply_jiggle_physics(skel: usize, st: &mut SoloState) {
             } else {
                 (st.jiggle.butt_spring[0].x, st.jiggle.butt_spring[1].x)
             };
+            let bl = bl.scale(strength);
+            let br = br.scale(strength);
             let side_x = [bl, bl, br, br];
             for (i, b_opt) in st.butt_bones.iter().enumerate() {
                 let Some(def) = *b_opt else { continue };
                 let x = side_x[i];
-                let dq = Quat::from_axis_angle(axis_z, (x.x * 5.0).clamp(-0.18, 0.18));
+                let dq = Quat::from_axis_angle(axis_z, (x.x * 5.0).clamp(-0.18 * strength, 0.18 * strength));
                 write_local_rot_trans(def, dq, x.scale(0.50));
             }
         }

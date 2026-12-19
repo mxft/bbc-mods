@@ -618,11 +618,14 @@ extern "C" fn cb_move_cancel_set(v: bool) {
     config::save();
 }
 
-extern "C" fn cb_jiggle_get() -> bool {
-    config::panim_jiggle_enabled()
+extern "C" fn cb_jiggle_get() -> i32 {
+    config::panim_jiggle_strength()
 }
-extern "C" fn cb_jiggle_set(v: bool) {
-    config::PANIM_JIGGLE_ENABLED.store(v, Ordering::Release);
+extern "C" fn cb_jiggle_set(v: i32) {
+    config::PANIM_JIGGLE_STRENGTH.store(
+        v.clamp(config::PANIM_JIGGLE_MIN, config::PANIM_JIGGLE_MAX),
+        Ordering::Release,
+    );
     config::save();
 }
 
@@ -673,11 +676,16 @@ fn register_mod_settings() {
         cb_move_cancel_get,
         cb_move_cancel_set,
     );
-    sdk::register_switch(
+    sdk::register_slider(
         GROUP,
         "lucia_emotes.panim_jiggle",
-        "Custom .panim Breast & Butt Jiggle",
-        "Enables live spring-damper breast and buttock physics during Custom .panim solo poses.",
+        "Custom .panim Jiggle Strength",
+        "Live spring-damper breast and buttock physics strength during Custom .panim solo poses (0% = off, 100% = default, 200% = max).",
+        config::PANIM_JIGGLE_MIN,
+        config::PANIM_JIGGLE_MAX,
+        config::PANIM_JIGGLE_STEP,
+        "%",
+        Some(config::PANIM_JIGGLE_DEFAULT),
         cb_jiggle_get,
         cb_jiggle_set,
     );

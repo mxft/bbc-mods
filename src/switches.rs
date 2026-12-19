@@ -81,6 +81,12 @@ pub struct Slider {
 }
 
 #[derive(Clone, Copy)]
+pub enum SliderKind {
+    Rust { get: fn() -> i32, set: fn(i32) },
+    C { get: extern "C" fn() -> i32, set: extern "C" fn(i32) },
+}
+
+#[derive(Clone, Copy)]
 pub struct SliderEntry {
     pub group: &'static str,
     pub key: &'static str,
@@ -91,8 +97,7 @@ pub struct SliderEntry {
     pub step: i32,
     pub suffix: &'static str,
     pub legacy_on: Option<i32>,
-    pub get: fn() -> i32,
-    pub set: fn(i32),
+    pub kind: SliderKind,
 }
 
 impl SliderEntry {
@@ -123,11 +128,17 @@ impl SliderEntry {
     }
 
     pub fn get(self) -> i32 {
-        (self.get)()
+        match self.kind {
+            SliderKind::Rust { get, .. } => get(),
+            SliderKind::C { get, .. } => get(),
+        }
     }
 
     pub fn set(self, value: i32) {
-        (self.set)(value)
+        match self.kind {
+            SliderKind::Rust { set, .. } => set(value),
+            SliderKind::C { set, .. } => set(value),
+        }
     }
 
     fn normalize(self, value: i32) -> i32 {
@@ -308,7 +319,7 @@ pub fn set_slider_index(key: &str, index: usize) -> bool {
 
 /// Registers a mod's numeric slider (call from the mod's install), applying its `mods.ini` value if any.
 pub fn register_slider(slider: Slider) {
-    let entry = SliderEntry {
+    register_slider_entry(SliderEntry {
         group: slider.group,
         key: slider.key,
         label: slider.label,
@@ -318,9 +329,40 @@ pub fn register_slider(slider: Slider) {
         step: slider.step,
         suffix: slider.suffix,
         legacy_on: slider.legacy_on,
-        get: slider.get,
-        set: slider.set,
-    };
+        kind: SliderKind::Rust { get: slider.get, set: slider.set },
+    });
+}
+
+/// Registers a C-ABI numeric slider from an external plugin DLL, applying its `mods.ini` value if any.
+#[allow(clippy::too_many_arguments)]
+pub fn register_c_slider(
+    group: &'static str,
+    key: &'static str,
+    label: &'static str,
+    help: &'static str,
+    min: i32,
+    max: i32,
+    step: i32,
+    suffix: &'static str,
+    legacy_on: Option<i32>,
+    get: extern "C" fn() -> i32,
+    set: extern "C" fn(i32),
+) {
+    register_slider_entry(SliderEntry {
+        group,
+        key,
+        label,
+        help,
+        min,
+        max,
+        step,
+        suffix,
+        legacy_on,
+        kind: SliderKind::C { get, set },
+    });
+}
+
+fn register_slider_entry(entry: SliderEntry) {
     note_group(entry.group);
     if let Some(raw) = saved_raw_value(entry.key) {
         entry.set(parse_slider_value(&raw, entry));
@@ -569,8 +611,7 @@ mod tests {
             step: 5,
             suffix: "%",
             legacy_on: Some(100),
-            get,
-            set,
+            kind: SliderKind::Rust { get, set },
         };
         let values = entry.values();
         assert_eq!(values.len(), 41);
