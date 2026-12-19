@@ -222,10 +222,16 @@ pub fn open_companion_crib_choice_modal(display_name: &str, is_mandy: bool, is_m
 }
 
 /// Queues opening the game's native Modal Choice Dialog for Street Escort client negotiation.
-pub fn open_street_escort_modal(keep_outfit_usd: u32, naked_usd: u32) {
+pub fn open_street_escort_modal(keep_outfit_usd: u32, naked_usd: u32, walk_up: bool) {
     if is_modal_open() {
         return;
     }
+    let body = if walk_up {
+        c"He walks right up to you and makes an offer. Set your rate:"
+    } else {
+        c"The driver rolls down his window and asks what you're offering. Set your rate:"
+    };
+    bbc_mods::pause_entries::set_label(TXT_STREET_BODY, Some(body));
     if let Ok(a) = std::ffi::CString::new(format!("Car Session (Keep Outfit) - ${keep_outfit_usd}")) {
         bbc_mods::pause_entries::set_label(TXT_STREET_KEEP_OUTFIT, Some(Box::leak(a.into_boxed_c_str())));
     }
@@ -244,8 +250,25 @@ pub fn open_street_escort_modal(keep_outfit_usd: u32, naked_usd: u32) {
         TXT_STREET_DECLINE,
     );
     tracing::info!(
-        "intimacy: queued native in-game street escort negotiation modal (${keep_outfit_usd} / ${naked_usd})"
+        "intimacy: queued native in-game street escort negotiation modal (${keep_outfit_usd} / ${naked_usd}, walk_up={walk_up})"
     );
+}
+
+fn club_title_cstr(club_name: Option<&str>) -> &'static std::ffi::CStr {
+    match club_name {
+        Some("Jack of Hearts") => c"JACK OF HEARTS",
+        Some("Delights Cabaret") => c"DELIGHTS CABARET",
+        Some("NINE1NINE") => c"NINE1NINE",
+        Some("The Vault") => c"THE VAULT",
+        Some("Doigt d'Or") => c"DOIGT D'OR",
+        Some("Malibu Club") => c"MALIBU CLUB",
+        Some("Vice Strip Club") => c"VICE STRIP CLUB",
+        Some("Shore Club") => c"SHORE CLUB",
+        Some("The Rusty Anchor") => c"THE RUSTY ANCHOR",
+        Some("Thirty Wolf") => c"THIRTY WOLF",
+        Some("Jacob's Tavern") => c"JACOB'S TAVERN",
+        _ => c"CLUB FLIRT",
+    }
 }
 
 /// Queues opening the game's native Modal Choice Dialog for Jason's Club or Street Flirt interaction.
@@ -253,20 +276,10 @@ pub fn open_flirt_choice_modal(is_club: bool, club_name: Option<&str>) {
     if is_modal_open() {
         return;
     }
-    let title_cstr: &'static std::ffi::CStr = match (is_club, club_name) {
-        (true, Some("Jack of Hearts")) => c"JACK OF HEARTS",
-        (true, Some("Delights Cabaret")) => c"DELIGHTS CABARET",
-        (true, Some("NINE1NINE")) => c"NINE1NINE",
-        (true, Some("The Vault")) => c"THE VAULT",
-        (true, Some("Doigt d'Or")) => c"DOIGT D'OR",
-        (true, Some("Malibu Club")) => c"MALIBU CLUB",
-        (true, Some("Vice Strip Club")) => c"VICE STRIP CLUB",
-        (true, Some("Shore Club")) => c"SHORE CLUB",
-        (true, Some("The Rusty Anchor")) => c"THE RUSTY ANCHOR",
-        (true, Some("Thirty Wolf")) => c"THIRTY WOLF",
-        (true, Some("Jacob's Tavern")) => c"JACOB'S TAVERN",
-        (true, _) => c"CLUB FLIRT",
-        (false, _) => c"VICE CITY FLIRT",
+    let title_cstr: &'static std::ffi::CStr = if is_club {
+        club_title_cstr(club_name)
+    } else {
+        c"VICE CITY FLIRT"
     };
     let body_cstr: &'static std::ffi::CStr = if is_club {
         c"She catches your eye across the club floor. How do you make your move?"
@@ -299,6 +312,38 @@ pub fn open_flirt_choice_modal(is_club: bool, club_name: Option<&str>) {
         TXT_FLIRT_BACK,
     );
     tracing::info!("intimacy: queued native in-game flirt modal choice dialog (is_club={is_club}, club={club_name:?})");
+}
+
+/// Queues opening the game's native Modal Choice Dialog when a woman approaches Jason herself.
+pub fn open_ambient_flirt_choice_modal(club_name: Option<&str>) {
+    if is_modal_open() {
+        return;
+    }
+    bbc_mods::pause_entries::set_label(TXT_FLIRT_TITLE, Some(club_title_cstr(club_name)));
+    bbc_mods::pause_entries::set_label(
+        TXT_FLIRT_BODY,
+        Some(c"She walks right up to you with a confident smile. How do you respond?"),
+    );
+    bbc_mods::pause_entries::set_label(
+        TXT_FLIRT_SMOOTH,
+        Some(c"Play It Smooth — Match Her Energy & Offer a Drink"),
+    );
+    bbc_mods::pause_entries::set_label(
+        TXT_FLIRT_BOLD,
+        Some(c"Be Bold — Invite Her Straight Back to Yours"),
+    );
+    PENDING_CHOICE.store(CHOICE_NONE, Ordering::Release);
+    MODAL_FROM_MISSION.store(false, Ordering::Release);
+    MODAL_KIND.store(MODAL_KIND_FLIRT, Ordering::Release);
+    MODAL_PENDING_OPEN.store(true, Ordering::Release);
+    crate::undress::request_open_modal(
+        TXT_FLIRT_TITLE,
+        TXT_FLIRT_BODY,
+        TXT_FLIRT_SMOOTH,
+        TXT_FLIRT_BOLD,
+        TXT_FLIRT_BACK,
+    );
+    tracing::info!("intimacy: queued native ambient flirt modal (club={club_name:?})");
 }
 
 /// Queues opening the game's native Modal Choice Dialog for clocking in at a strip club.

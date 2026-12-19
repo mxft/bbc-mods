@@ -49,13 +49,13 @@ use crate::rva::{
     clear_ped_tasks_primary_locked, clear_ped_tasks_real_locked, clip_initial_mover_pos_locked,
     configure_escort_client_ped_locked,
     create_native_blip_at_coords_locked, default_model_look, does_anim_dict_exist_locked,
-    entity_basis_and_pos, entity_bone_world_pos, entity_is_visible, entity_model_key64_and_aabb,
+    entity_basis_and_pos, entity_bone_world_pos, entity_handle, entity_is_visible, entity_model_key64_and_aabb,
     entity_world_pos, entity_yaw, find_model_look_by_outfit, find_vehicle_front_occupants,
     for_each_live_building, for_each_live_object, for_each_live_ped, for_each_live_vehicle,
     gameplay_cam_frame, get_anim_clip_locked, get_interior_at_coords,
     get_script_task_status_locked, has_anim_dict_loaded_locked, has_current_script_handler_locked,
-    has_look_loaded, is_first_person_view_active, is_lucia_ped, is_ped_dead_or_dying,
-    is_ped_in_group_of_locked, is_ped_live, is_ped_male_human, is_ped_task_active,
+    has_look_loaded, is_cellphone_active, is_first_person_view_active, is_jason_ped, is_lucia_ped,
+    is_ped_dead_or_dying, is_ped_in_group_of_locked, is_ped_live, is_ped_male_human, is_ped_task_active,
     is_script_task_active_locked, is_vehicle_live, local_player_ped, ped_current_vehicle,
     ped_gender_debug, play_text_alert_sound, probe_world_ray, refresh_native_hud_cash_locked,
     remove_native_blip_locked, remove_ped_from_group_locked, request_anim_dict_locked,
@@ -82,6 +82,28 @@ use crate::undress::{self, MaleNudeProfile};
 
 const RATE_KEEP_OUTFIT_USD: u32 = 200;
 const RATE_NAKED_USD: u32 = 350;
+
+// Twerk solicitation notice scaling by outfit stage (Clothed / TopOff / FullNude).
+const NOTICE_MIN_MS_CLOTHED: u64 = 6_500;
+const NOTICE_MIN_MS_TOP_OFF: u64 = 4_000;
+const NOTICE_MIN_MS_FULL_NUDE: u64 = 2_000;
+const NOTICE_CHANCE_PCT_CLOTHED: u32 = 12;
+const NOTICE_CHANCE_PCT_TOP_OFF: u32 = 28;
+const NOTICE_CHANCE_PCT_FULL_NUDE: u32 = 45;
+const PARKED_SPAWN_DELAY_MS_CLOTHED: u64 = 18_000;
+const PARKED_SPAWN_DELAY_MS_TOP_OFF: u64 = 12_000;
+const PARKED_SPAWN_DELAY_MS_FULL_NUDE: u64 = 8_000;
+
+// Ambient walk-up proposals (no twerking required).
+const AMBIENT_CHECK_INTERVAL_MS: u64 = 1_500;
+const AMBIENT_INITIAL_GRACE_MS: u64 = 8_000;
+const AMBIENT_CLUB_CHANCE_PCT: u32 = 5;
+const AMBIENT_STREET_CHANCE_PCT: u32 = 3;
+const AMBIENT_POST_EVENT_COOLDOWN_MS: u64 = 90_000;
+const AMBIENT_DECLINED_PED_COOLDOWN_MS: u64 = 180_000;
+const AMBIENT_MIN_DIST_M: f32 = 4.0;
+const AMBIENT_MAX_DIST_M: f32 = 18.0;
+const AMBIENT_MAX_DZ_M: f32 = 2.2;
 
 /// Verified native in-game companion blip style, sprite & GPS modifier hashes
 /// (identical to `bootycall.rs` & `mod-burglary/src/burglary.rs`, live-verified on radar + map).
@@ -457,6 +479,37 @@ enum SoloOutfitStage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TwerkNoticeProfile {
+    min_delay_ms: u64,
+    chance_pct: u32,
+    parked_spawn_delay_ms: u64,
+}
+
+fn twerk_notice_profile(stage: SoloOutfitStage) -> TwerkNoticeProfile {
+    match stage {
+        SoloOutfitStage::Clothed => TwerkNoticeProfile {
+            min_delay_ms: NOTICE_MIN_MS_CLOTHED,
+            chance_pct: NOTICE_CHANCE_PCT_CLOTHED,
+            parked_spawn_delay_ms: PARKED_SPAWN_DELAY_MS_CLOTHED,
+        },
+        SoloOutfitStage::TopOff => TwerkNoticeProfile {
+            min_delay_ms: NOTICE_MIN_MS_TOP_OFF,
+            chance_pct: NOTICE_CHANCE_PCT_TOP_OFF,
+            parked_spawn_delay_ms: PARKED_SPAWN_DELAY_MS_TOP_OFF,
+        },
+        SoloOutfitStage::FullNude => TwerkNoticeProfile {
+            min_delay_ms: NOTICE_MIN_MS_FULL_NUDE,
+            chance_pct: NOTICE_CHANCE_PCT_FULL_NUDE,
+            parked_spawn_delay_ms: PARKED_SPAWN_DELAY_MS_FULL_NUDE,
+        },
+    }
+}
+
+fn ambient_proposal_chance_pct(in_club: bool) -> u32 {
+    if in_club { AMBIENT_CLUB_CHANCE_PCT } else { AMBIENT_STREET_CHANCE_PCT }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SolicitPhase {
     Idle,
     /// Lucia is twerking outdoors; scanning nearby male traffic (or nearby parked car after 2s).
@@ -563,6 +616,12 @@ struct EscortState {
     last_traffic_scan_ms: u64,
     last_scan_log_ms: u64,
     last_drive_cmd_ms: u64,
+    solicit_started_ms: u64,
+    solicit_roll_counter: u64,
+    ambient_declined_peds: Vec<(u32, u64)>,
+    ambient_next_ms: u64,
+    ambient_last_scan_ms: u64,
+    ambient_roll_counter: u64,
     // Persistent companion client spawner (`bootycall.rs` `POPTYPE_MISSION` pipeline)
     spawn_roster_idx: usize,
     spawn_target_veh: usize,
@@ -660,6 +719,12 @@ impl EscortState {
             last_traffic_scan_ms: 0,
             last_scan_log_ms: 0,
             last_drive_cmd_ms: 0,
+            solicit_started_ms: 0,
+            solicit_roll_counter: 0,
+            ambient_declined_peds: Vec::new(),
+            ambient_next_ms: 0,
+            ambient_last_scan_ms: 0,
+            ambient_roll_counter: 0,
             spawn_roster_idx: 0,
             spawn_target_veh: 0,
             spawn_model_req: None,
@@ -1809,9 +1874,61 @@ fn scan_nearby_parked_client_car(
     best.map(|(v, p, _)| (v, p))
 }
 
+fn is_ambient_ped_declined(declined: &mut Vec<(u32, u64)>, handle: u32, now_ms: u64) -> bool {
+    declined.retain(|&(_, until)| until > now_ms);
+    declined.iter().any(|&(h, _)| h == handle)
+}
+
+fn record_ambient_ped_declined(declined: &mut Vec<(u32, u64)>, handle: u32, now_ms: u64) {
+    declined.retain(|&(h, until)| h != handle && until > now_ms);
+    if declined.len() >= 32 {
+        declined.remove(0);
+    }
+    declined.push((handle, now_ms.saturating_add(AMBIENT_DECLINED_PED_COOLDOWN_MS)));
+}
+
+/// Scans live peds for a nearby adult male on foot who can walk up to Lucia with an offer.
+fn scan_ambient_male_candidate(
+    player: usize,
+    player_pos: Vec3,
+    player_interior: i32,
+    declined: &mut Vec<(u32, u64)>,
+    now_ms: u64,
+) -> Option<(usize, u32, Vec3)> {
+    let mut best: Option<(f32, usize, u32, Vec3)> = None;
+    for_each_live_ped(player, |ped, tpos, _| {
+        if is_ped_dead_or_dying(ped) || ped_current_vehicle(ped).is_some() {
+            return;
+        }
+        if !is_ped_male_human(ped) || is_jason_ped(ped) || is_lucia_ped(ped) {
+            return;
+        }
+        let Some(handle) = entity_handle(ped) else { return };
+        if is_ambient_ped_declined(declined, handle, now_ms) {
+            return;
+        }
+        let dz = (tpos.z - player_pos.z).abs();
+        if dz > AMBIENT_MAX_DZ_M {
+            return;
+        }
+        let d2 = player_pos.dist_2d(tpos);
+        if !(AMBIENT_MIN_DIST_M..=AMBIENT_MAX_DIST_M).contains(&d2) {
+            return;
+        }
+        if player_interior != 0 && get_interior_at_coords(tpos) != player_interior {
+            return;
+        }
+        let score = (d2 - 9.0).abs();
+        if best.map_or(true, |(bs, _, _, _)| score < bs) {
+            best = Some((score, ped, handle, tpos));
+        }
+    });
+    best.map(|(_, ped, handle, pos)| (ped, handle, pos))
+}
+
 /// Computes a safe face-to-face standing point `1.85m` from `player_pos` toward `client_pos`
 /// and the yaw facing squarely toward `player_pos`.
-fn compute_client_walk_approach(player_pos: Vec3, client_pos: Vec3) -> (Vec3, f32) {
+pub(crate) fn compute_client_walk_approach(player_pos: Vec3, client_pos: Vec3) -> (Vec3, f32) {
     let mut away = Vec3::new(client_pos.x - player_pos.x, client_pos.y - player_pos.y, 0.0);
     let len = (away.x * away.x + away.y * away.y).sqrt();
     if len < 0.05 {
@@ -2018,6 +2135,7 @@ fn stop_dance_inner(st: &mut EscortState, restore_outfit: bool) {
 fn release_client_inner(st: &mut EscortState, add_cooldown: bool, now_ms: u64) {
     let ped = st.client_ped;
     let veh = st.client_veh;
+    let ped_handle = if ped != 0 { entity_handle(ped) } else { None };
     st.client_ped = 0;
     st.client_veh = 0;
     st.client_configured = false;
@@ -2051,6 +2169,11 @@ fn release_client_inner(st: &mut EscortState, add_cooldown: bool, now_ms: u64) {
     if add_cooldown && veh != 0 {
         st.declined_vehs.retain(|&(_, until)| now_ms < until);
         st.declined_vehs.push((veh, now_ms.saturating_add(60_000)));
+    } else if add_cooldown && veh == 0 {
+        if let Some(handle) = ped_handle {
+            record_ambient_ped_declined(&mut st.ambient_declined_peds, handle, now_ms);
+        }
+        st.ambient_next_ms = st.ambient_next_ms.max(now_ms.saturating_add(45_000));
     }
     if ped != 0 {
         st.pending_dismiss_client = Some((ped, veh, now_ms));
@@ -2314,7 +2437,6 @@ pub fn tick_frame(
                         st.agreed_rate_usd = rate;
                         // Stop twerking cleanly (keep outfit if they already stripped; restore on scene exit).
                         stop_dance_inner(&mut st, false);
-                        st.solicit = SolicitPhase::FollowToCar;
                         st.client_entered_phase_ms = now;
                         st.last_drive_cmd_ms = 0;
                         st.client_enter_task_active = false;
@@ -2322,22 +2444,48 @@ pub fn tick_frame(
                         st.both_seated_since_ms = 0;
                         st.player_out_of_car_since_ms = 0;
                         st.pending_player_board_car = false;
-                        set_desired_objective(
-                            &mut st,
-                            Some("Follow the ~COLOR_MISSION_SIDE~client~s~ back to his car and press [Y/E] to get in."),
-                        );
-                        undress::request_toast(
-                            "STREET CLIENT",
-                            &format!(
-                                "Deal agreed (${rate}, {}). Follow him back to his car!",
-                                if naked { "Naked" } else { "Keep Outfit" }
-                            ),
-                            4.0,
-                        );
+                        let has_car = st.client_veh != 0 && is_vehicle_live(st.client_veh);
+                        if has_car {
+                            st.solicit = SolicitPhase::FollowToCar;
+                            set_desired_objective(
+                                &mut st,
+                                Some("Follow the ~COLOR_MISSION_SIDE~client~s~ back to his car and press [Y/E] to get in."),
+                            );
+                            undress::request_toast(
+                                "STREET CLIENT",
+                                &format!(
+                                    "Deal agreed (${rate}, {}). Follow him back to his car!",
+                                    if naked { "Naked" } else { "Keep Outfit" }
+                                ),
+                                4.0,
+                            );
+                        } else {
+                            // Ambient walk-up client with no car: he follows Lucia to a wall / parked car / quiet spot.
+                            st.solicit = SolicitPhase::AtSecludedSpot;
+                            st.spot_walked_out = true;
+                            st.spot_primary_target = None;
+                            st.spot_secondary_target = None;
+                            st.last_spot_group_check_ms = 0;
+                            st.client_exited_car_cmd_sent = false;
+                            set_desired_objective(
+                                &mut st,
+                                Some("Lead the ~COLOR_MISSION_SIDE~client~s~ to a wall, parked car, or quiet spot and press [Y/E]."),
+                            );
+                            undress::request_toast(
+                                "STREET CLIENT",
+                                &format!(
+                                    "Deal agreed (${rate}, {}). He's following you - find a quiet spot!",
+                                    if naked { "Naked" } else { "Keep Outfit" }
+                                ),
+                                4.0,
+                            );
+                        }
                         tracing::info!(
-                            "intimacy[escort]: deal accepted (rate=${rate}, naked={naked}, client={:#x}, veh={:#x}) -> FollowToCar",
+                            "intimacy[escort]: deal accepted (rate=${rate}, naked={naked}, client={:#x}, veh={:#x}, walk_up={}) -> {}",
                             st.client_ped,
-                            st.client_veh
+                            st.client_veh,
+                            !has_car,
+                            if has_car { "FollowToCar" } else { "AtSecludedSpot (on-foot)" }
                         );
                         HAS_SCRIPT_WORK.store(true, Ordering::Release);
                     }
@@ -2346,6 +2494,8 @@ pub fn tick_frame(
                         release_client_inner(&mut st, true, now);
                         if st.dance_mode == DanceMode::StreetTwerk && SOLICIT_ENABLED.load(Ordering::Relaxed) {
                             st.solicit = SolicitPhase::Soliciting;
+                            st.solicit_started_ms = now;
+                            st.last_traffic_scan_ms = now;
                             set_desired_objective(
                                 &mut st,
                                 Some("Twerk by the street to attract a ~COLOR_MISSION_SIDE~client~s~."),
@@ -2453,14 +2603,15 @@ pub fn tick_frame(
                 if !indoors && SOLICIT_ENABLED.load(Ordering::Relaxed) {
                     st.solicit = SolicitPhase::Soliciting;
                     st.client_entered_phase_ms = now;
-                    st.last_traffic_scan_ms = 0;
+                    st.solicit_started_ms = now;
+                    st.last_traffic_scan_ms = now;
                     set_desired_objective(
                         &mut st,
                         Some("Twerk by the street to attract a ~COLOR_MISSION_SIDE~client~s~."),
                     );
                     undress::request_toast(
                         "STREET SOLICITING",
-                        "Twerking on the street! Wait for a guy to pull up.",
+                        "Twerking on the street! Strip to get noticed faster - wait for a guy.",
                         3.5,
                     );
                 } else {
@@ -2482,6 +2633,73 @@ pub fn tick_frame(
                 tracing::info!("intimacy[dance]: stopped dancing via toggle");
             }
             _ => {}
+        }
+    }
+
+    // 2b) Ambient NPC walk-up proposals (no twerking required)
+    if st.dance_mode == DanceMode::None
+        && st.solicit == SolicitPhase::Idle
+        && in_veh.is_none()
+        && !companion_active
+        && crate::ambient_propositions_enabled()
+        && !crate::strip_club::is_on_shift()
+        && !is_cellphone_active()
+    {
+        let fast = crate::ambient_fast_mode();
+        if st.ambient_next_ms == 0 {
+            st.ambient_next_ms = now.saturating_add(if fast { 1_000 } else { AMBIENT_INITIAL_GRACE_MS });
+        }
+        let interval = if fast { 500 } else { AMBIENT_CHECK_INTERVAL_MS };
+        if now >= st.ambient_next_ms && now.saturating_sub(st.ambient_last_scan_ms) >= interval {
+            st.ambient_last_scan_ms = now;
+            let interior = get_interior_at_coords(ppos);
+            let club = crate::flirt::detect_club_context(ppos);
+            if club.is_some() || interior == 0 {
+                if let Some((ped, handle, cpos)) =
+                    scan_ambient_male_candidate(player, ppos, interior, &mut st.ambient_declined_peds, now)
+                {
+                    st.ambient_roll_counter = st.ambient_roll_counter.wrapping_add(1);
+                    let roll = crate::flirt::roll_0_99(now, handle, st.ambient_roll_counter);
+                    let chance = if fast { 100 } else { ambient_proposal_chance_pct(club.is_some()) };
+                    if roll < chance {
+                        let (wpos, wyaw) = compute_client_walk_approach(ppos, cpos);
+                        st.client_ped = ped;
+                        st.client_veh = 0;
+                        st.client_configured = false;
+                        st.client_exited_car_cmd_sent = false;
+                        st.pending_player_board_car = false;
+                        st.walk_target_pos = wpos;
+                        st.walk_target_yaw = wyaw;
+                        st.solicit = SolicitPhase::ClientWalkingToPlayer;
+                        st.client_entered_phase_ms = now;
+                        st.last_drive_cmd_ms = 0;
+                        st.car_still_since_ms = 0;
+                        st.ambient_next_ms = now.saturating_add(if fast {
+                            4_000
+                        } else {
+                            AMBIENT_POST_EVENT_COOLDOWN_MS
+                        });
+                        undress::set_protected_escort_entities(ped, 0);
+                        undress::register_ped_male_nude_profile(ped, MaleNudeProfile::tan_latino());
+                        undress::request_preload_male_files(ped);
+                        st.desired_blip_pos = Some((cpos, "Client", false));
+                        set_desired_objective(
+                            &mut st,
+                            Some("A ~COLOR_MISSION_SIDE~man~s~ is walking over to make you an offer."),
+                        );
+                        undress::request_toast(
+                            "AMBIENT OFFER",
+                            "A guy noticed you and is walking over to talk.",
+                            3.5,
+                        );
+                        tracing::info!(
+                            "intimacy[escort]: ambient walk-up ped={ped:#x} handle={handle:#x} dist={:.1}m club={club:?} roll={roll} < {chance}%",
+                            ppos.dist_2d(cpos)
+                        );
+                        HAS_SCRIPT_WORK.store(true, Ordering::Release);
+                    }
+                }
+            }
         }
     }
 
@@ -2692,105 +2910,136 @@ pub fn tick_frame(
             if st.dance_mode != DanceMode::StreetTwerk {
                 st.solicit = SolicitPhase::Idle;
                 set_desired_objective(&mut st, None);
+            } else if st.solicit_started_ms == 0 {
+                st.solicit_started_ms = now;
+                st.last_traffic_scan_ms = now;
             } else if now.saturating_sub(st.last_traffic_scan_ms) >= 600 {
                 st.last_traffic_scan_ms = now;
-                let (found, stats) =
-                    scan_passing_male_client(player, ppos, &st.declined_vehs, now);
-                if let Some((driver, veh, vpos)) = found {
-                    let pullup = compute_curb_pullup(ppos, vpos);
-                    st.client_ped = driver;
-                    st.client_veh = veh;
-                    st.client_configured = false;
-                    st.client_exited_car_cmd_sent = false;
-                    st.pending_player_board_car = false;
-                    st.pullup_pos = pullup;
-                    st.solicit = SolicitPhase::ClientApproaching;
-                    st.client_entered_phase_ms = now;
-                    st.last_drive_cmd_ms = 0;
-                    st.last_car_pos = vpos;
-                    st.last_car_check_ms = now;
-                    st.car_still_since_ms = 0;
-                    undress::set_protected_escort_entities(driver, veh);
-                    // Register default male nude profile & preload genitals so car sex has full anatomy!
-                    undress::register_ped_male_nude_profile(driver, MaleNudeProfile::tan_latino());
-                    undress::request_preload_male_files(driver);
-                    st.desired_blip_pos = Some((vpos, "Client", false));
-                    set_desired_objective(
-                        &mut st,
-                        Some("A ~COLOR_MISSION_SIDE~client~s~ noticed you. Wait for him to pull over."),
-                    );
-                    undress::request_toast(
-                        "CLIENT APPROACHING",
-                        "A guy spotted you and is pulling over!",
-                        3.5,
-                    );
-                    tracing::info!(
-                        "intimacy[escort]: locked onto male client ped={driver:#x} veh={veh:#x} dist={:.1}m pullup=({:.1},{:.1},{:.1}) [scan: total={} range={} size={} seats={} drv={} solo={} male={}]",
-                        ppos.dist_2d(vpos),
-                        pullup.x,
-                        pullup.y,
-                        pullup.z,
-                        stats.total,
-                        stats.in_range,
-                        stats.size_ok,
-                        stats.seats_ok,
-                        stats.has_driver,
-                        stats.solo_front,
-                        stats.male_ok,
-                    );
-                    HAS_SCRIPT_WORK.store(true, Ordering::Release);
-                } else if now.saturating_sub(st.client_entered_phase_ms) >= 2_000 {
-                    // No live solo male driver passing within 45m -> spawn a real persistent
-                    // `POPTYPE_MISSION` male companion client into a nearby empty civilian car
-                    // (exact `bootycall.rs` companion pipeline + `PED::SET_PED_INTO_VEHICLE`).
-                    if let Some((veh, vpos)) =
-                        scan_nearby_parked_client_car(ppos, &st.declined_vehs, now)
-                    {
-                        st.spawn_target_veh = veh;
-                        st.spawn_look_checked = false;
-                        st.spawn_look12 = None;
-                        st.spawn_look_wait_ms = 0;
-                        if st.spawn_model_req.is_none() {
-                            st.spawn_model_req = Some(PinnedPedModelReq::new_boxed());
+                let elapsed = now.saturating_sub(st.solicit_started_ms);
+                let profile = twerk_notice_profile(st.solo_outfit);
+                let fast = crate::ambient_fast_mode();
+                if fast || elapsed >= profile.min_delay_ms {
+                    let chance = if fast { 100 } else { profile.chance_pct };
+                    st.solicit_roll_counter = st.solicit_roll_counter.wrapping_add(1);
+                    let handle = entity_handle(player).unwrap_or(0);
+                    let roll = crate::flirt::roll_0_99(now, handle, st.solicit_roll_counter);
+                    if roll < chance {
+                        let (found, stats) =
+                            scan_passing_male_client(player, ppos, &st.declined_vehs, now);
+                        if let Some((driver, veh, vpos)) = found {
+                            let pullup = compute_curb_pullup(ppos, vpos);
+                            st.client_ped = driver;
+                            st.client_veh = veh;
+                            st.client_configured = false;
+                            st.client_exited_car_cmd_sent = false;
+                            st.pending_player_board_car = false;
+                            st.pullup_pos = pullup;
+                            st.solicit = SolicitPhase::ClientApproaching;
+                            st.client_entered_phase_ms = now;
+                            st.last_drive_cmd_ms = 0;
+                            st.last_car_pos = vpos;
+                            st.last_car_check_ms = now;
+                            st.car_still_since_ms = 0;
+                            undress::set_protected_escort_entities(driver, veh);
+                            // Register default male nude profile & preload genitals so car sex has full anatomy!
+                            undress::register_ped_male_nude_profile(driver, MaleNudeProfile::tan_latino());
+                            undress::request_preload_male_files(driver);
+                            st.desired_blip_pos = Some((vpos, "Client", false));
+                            set_desired_objective(
+                                &mut st,
+                                Some("A ~COLOR_MISSION_SIDE~client~s~ noticed you. Wait for him to pull over."),
+                            );
+                            undress::request_toast(
+                                "CLIENT APPROACHING",
+                                "A guy spotted you and is pulling over!",
+                                3.5,
+                            );
+                            tracing::info!(
+                                "intimacy[escort]: outfit={:?} notice roll={roll} < {chance}% elapsed={elapsed}ms -> locked onto male client ped={driver:#x} veh={veh:#x} dist={:.1}m pullup=({:.1},{:.1},{:.1}) [scan: total={} range={} size={} seats={} drv={} solo={} male={}]",
+                                st.solo_outfit,
+                                ppos.dist_2d(vpos),
+                                pullup.x,
+                                pullup.y,
+                                pullup.z,
+                                stats.total,
+                                stats.in_range,
+                                stats.size_ok,
+                                stats.seats_ok,
+                                stats.has_driver,
+                                stats.solo_front,
+                                stats.male_ok,
+                            );
+                            HAS_SCRIPT_WORK.store(true, Ordering::Release);
+                        } else if elapsed >= (if fast { 1_500 } else { profile.parked_spawn_delay_ms }) {
+                            // No live solo male driver passing within 45m -> spawn a real persistent
+                            // `POPTYPE_MISSION` male companion client into a nearby empty civilian car
+                            // (exact `bootycall.rs` companion pipeline + `PED::SET_PED_INTO_VEHICLE`).
+                            if let Some((veh, vpos)) =
+                                scan_nearby_parked_client_car(ppos, &st.declined_vehs, now)
+                            {
+                                st.spawn_target_veh = veh;
+                                st.spawn_look_checked = false;
+                                st.spawn_look12 = None;
+                                st.spawn_look_wait_ms = 0;
+                                if st.spawn_model_req.is_none() {
+                                    st.spawn_model_req = Some(PinnedPedModelReq::new_boxed());
+                                }
+                                st.pending_release_model_req = false;
+                                st.solicit = SolicitPhase::SpawningClient;
+                                st.client_entered_phase_ms = now;
+                                st.pullup_pos = compute_curb_pullup(ppos, vpos);
+                                let arch = STREET_CLIENT_ROSTER
+                                    [st.spawn_roster_idx % STREET_CLIENT_ROSTER.len()];
+                                tracing::info!(
+                                    "intimacy[escort]: outfit={:?} elapsed={elapsed}ms roll={roll} < {chance}% -> spawning persistent companion '{}' into nearby car veh={veh:#x} dist={:.1}m",
+                                    st.solo_outfit,
+                                    arch.name,
+                                    ppos.dist_2d(vpos)
+                                );
+                                HAS_SCRIPT_WORK.store(true, Ordering::Release);
+                            } else if now.saturating_sub(st.last_scan_log_ms) >= 5_000 {
+                                st.last_scan_log_ms = now;
+                                tracing::info!(
+                                    "intimacy[escort]: soliciting scan (no nearby male driver or empty car within 48m) outfit={:?} total={} in_range={} size_ok={} seats_ok={} has_driver={} solo_front={} male_ok={} sample_reject={:?}",
+                                    st.solo_outfit,
+                                    stats.total,
+                                    stats.in_range,
+                                    stats.size_ok,
+                                    stats.seats_ok,
+                                    stats.has_driver,
+                                    stats.solo_front,
+                                    stats.male_ok,
+                                    stats.sample_reject,
+                                );
+                            }
+                        } else if now.saturating_sub(st.last_scan_log_ms) >= 5_000 {
+                            st.last_scan_log_ms = now;
+                            tracing::info!(
+                                "intimacy[escort]: soliciting scan (no match yet) outfit={:?} elapsed={elapsed}ms total={} in_range={} size_ok={} seats_ok={} has_driver={} solo_front={} male_ok={} sample_reject={:?}",
+                                st.solo_outfit,
+                                stats.total,
+                                stats.in_range,
+                                stats.size_ok,
+                                stats.seats_ok,
+                                stats.has_driver,
+                                stats.solo_front,
+                                stats.male_ok,
+                                stats.sample_reject,
+                            );
                         }
-                        st.pending_release_model_req = false;
-                        st.solicit = SolicitPhase::SpawningClient;
-                        st.client_entered_phase_ms = now;
-                        st.pullup_pos = compute_curb_pullup(ppos, vpos);
-                        let arch = STREET_CLIENT_ROSTER
-                            [st.spawn_roster_idx % STREET_CLIENT_ROSTER.len()];
-                        tracing::info!(
-                            "intimacy[escort]: no live male driver within 45m -> spawning persistent companion '{}' into nearby car veh={veh:#x} dist={:.1}m",
-                            arch.name,
-                            ppos.dist_2d(vpos)
-                        );
-                        HAS_SCRIPT_WORK.store(true, Ordering::Release);
                     } else if now.saturating_sub(st.last_scan_log_ms) >= 5_000 {
                         st.last_scan_log_ms = now;
                         tracing::info!(
-                            "intimacy[escort]: soliciting scan (no nearby male driver or empty car within 48m) total={} in_range={} size_ok={} seats_ok={} has_driver={} solo_front={} male_ok={} sample_reject={:?}",
-                            stats.total,
-                            stats.in_range,
-                            stats.size_ok,
-                            stats.seats_ok,
-                            stats.has_driver,
-                            stats.solo_front,
-                            stats.male_ok,
-                            stats.sample_reject,
+                            "intimacy[escort]: twerk notice roll={roll} >= {chance}% outfit={:?} elapsed={elapsed}ms - still waiting",
+                            st.solo_outfit
                         );
                     }
                 } else if now.saturating_sub(st.last_scan_log_ms) >= 5_000 {
                     st.last_scan_log_ms = now;
                     tracing::info!(
-                        "intimacy[escort]: soliciting scan (no match yet) total={} in_range={} size_ok={} seats_ok={} has_driver={} solo_front={} male_ok={} sample_reject={:?}",
-                        stats.total,
-                        stats.in_range,
-                        stats.size_ok,
-                        stats.seats_ok,
-                        stats.has_driver,
-                        stats.solo_front,
-                        stats.male_ok,
-                        stats.sample_reject,
+                        "intimacy[escort]: twerk warm-up outfit={:?} elapsed={elapsed}ms < min={}ms",
+                        st.solo_outfit,
+                        profile.min_delay_ms
                     );
                 }
             }
@@ -2811,6 +3060,8 @@ pub fn tick_frame(
                 }
                 st.solicit = SolicitPhase::Soliciting;
                 st.client_entered_phase_ms = now;
+                st.solicit_started_ms = now;
+                st.last_traffic_scan_ms = now;
                 HAS_SCRIPT_WORK.store(true, Ordering::Release);
             } else {
                 HAS_SCRIPT_WORK.store(true, Ordering::Release);
@@ -2828,6 +3079,10 @@ pub fn tick_frame(
                 } else {
                     SolicitPhase::Idle
                 };
+                if st.solicit == SolicitPhase::Soliciting {
+                    st.solicit_started_ms = now;
+                    st.last_traffic_scan_ms = now;
+                }
                 if st.solicit == SolicitPhase::Idle {
                     set_desired_objective(&mut st, None);
                 } else {
@@ -2901,6 +3156,10 @@ pub fn tick_frame(
                     } else {
                         SolicitPhase::Idle
                     };
+                    if st.solicit == SolicitPhase::Soliciting {
+                        st.solicit_started_ms = now;
+                        st.last_traffic_scan_ms = now;
+                    }
                     if st.solicit == SolicitPhase::Idle {
                         set_desired_objective(&mut st, None);
                     }
@@ -2911,15 +3170,18 @@ pub fn tick_frame(
             }
         }
         SolicitPhase::ClientWalkingToPlayer => {
+            let veh_lost = st.client_veh != 0 && !is_vehicle_live(st.client_veh);
             if !is_ped_live(st.client_ped)
                 || is_ped_dead_or_dying(st.client_ped)
-                || !is_vehicle_live(st.client_veh)
+                || veh_lost
             {
                 tracing::info!("intimacy[escort]: walking client lost -> resuming scan if still twerking");
                 release_client_inner(&mut st, false, now);
                 if st.dance_mode == DanceMode::StreetTwerk {
                     st.solicit = SolicitPhase::Soliciting;
                     st.client_entered_phase_ms = now;
+                    st.solicit_started_ms = now;
+                    st.last_traffic_scan_ms = now;
                     set_desired_objective(
                         &mut st,
                         Some("Twerk by the street to attract a ~COLOR_MISSION_SIDE~client~s~."),
@@ -2928,86 +3190,102 @@ pub fn tick_frame(
                     st.solicit = SolicitPhase::Idle;
                     set_desired_objective(&mut st, None);
                 }
-            } else if let (Some(cpos), Some(vpos)) =
-                (entity_world_pos(st.client_ped), entity_world_pos(st.client_veh))
-            {
-                let d_ped = ppos.dist_2d(cpos);
-                let d_veh = ppos.dist_2d(vpos);
-                let elapsed = now.saturating_sub(st.client_entered_phase_ms);
-                st.desired_blip_pos = Some((cpos, "Client", false));
+            } else if let Some(cpos) = entity_world_pos(st.client_ped) {
+                let vpos_opt = if st.client_veh != 0 {
+                    entity_world_pos(st.client_veh)
+                } else {
+                    None
+                };
+                if st.client_veh == 0 || vpos_opt.is_some() {
+                    let d_ped = ppos.dist_2d(cpos);
+                    let d_veh = vpos_opt.map(|v| ppos.dist_2d(v)).unwrap_or(f32::MAX);
+                    let elapsed = now.saturating_sub(st.client_entered_phase_ms);
+                    st.desired_blip_pos = Some((cpos, "Client", false));
 
-                // Track car deceleration so TASK_LEAVE_VEHICLE fires cleanly once stopped.
-                if ped_current_vehicle(st.client_ped) == Some(st.client_veh) {
-                    if now.saturating_sub(st.last_car_check_ms) >= 250 {
-                        let dt = (now.saturating_sub(st.last_car_check_ms) as f32 / 1000.0).max(0.05);
-                        let speed = vpos.dist(st.last_car_pos) / dt;
-                        st.last_car_pos = vpos;
-                        st.last_car_check_ms = now;
-                        if speed <= 1.5 {
-                            if st.car_still_since_ms == 0 {
-                                st.car_still_since_ms = now;
+                    // Track car deceleration so TASK_LEAVE_VEHICLE fires cleanly once stopped.
+                    if st.client_veh != 0 && ped_current_vehicle(st.client_ped) == Some(st.client_veh) {
+                        if let Some(vpos) = vpos_opt {
+                            if now.saturating_sub(st.last_car_check_ms) >= 250 {
+                                let dt = (now.saturating_sub(st.last_car_check_ms) as f32 / 1000.0).max(0.05);
+                                let speed = vpos.dist(st.last_car_pos) / dt;
+                                st.last_car_pos = vpos;
+                                st.last_car_check_ms = now;
+                                if speed <= 1.5 {
+                                    if st.car_still_since_ms == 0 {
+                                        st.car_still_since_ms = now;
+                                    }
+                                } else {
+                                    st.car_still_since_ms = 0;
+                                }
                             }
-                        } else {
-                            st.car_still_since_ms = 0;
                         }
-                    }
-                } else {
-                    let (wpos, wyaw) = compute_client_walk_approach(ppos, cpos);
-                    st.walk_target_pos = wpos;
-                    st.walk_target_yaw = wyaw;
-                }
-
-                let arrived_on_foot = ped_current_vehicle(st.client_ped).is_none() && d_ped <= 3.6;
-                let player_walked_up = d_ped <= 3.6 || d_veh <= 4.0 || in_veh == Some(st.client_veh);
-                if arrived_on_foot || player_walked_up {
-                    st.solicit = SolicitPhase::ClientWaiting;
-                    st.client_entered_phase_ms = now;
-                    st.last_drive_cmd_ms = 0;
-                    set_desired_objective(
-                        &mut st,
-                        Some("Talk to the ~COLOR_MISSION_SIDE~client~s~ to negotiate."),
-                    );
-                    undress::request_toast(
-                        "CLIENT READY",
-                        "Press [Y/E] to negotiate, or [X/G] to wave him off.",
-                        4.0,
-                    );
-                    tracing::info!(
-                        "intimacy[escort]: client reached Lucia (d_ped={d_ped:.1}m, d_veh={d_veh:.1}m, on_foot={}) -> ClientWaiting",
-                        ped_current_vehicle(st.client_ped).is_none()
-                    );
-                    HAS_SCRIPT_WORK.store(true, Ordering::Release);
-                } else if elapsed >= 32_000 || (d_ped > 85.0 && d_veh > 85.0) {
-                    tracing::info!(
-                        "intimacy[escort]: walking client timed out (d_ped={d_ped:.1}m, d_veh={d_veh:.1}m) -> releasing"
-                    );
-                    release_client_inner(&mut st, true, now);
-                    st.solicit = if st.dance_mode == DanceMode::StreetTwerk {
-                        SolicitPhase::Soliciting
                     } else {
-                        SolicitPhase::Idle
-                    };
-                    if st.solicit == SolicitPhase::Idle {
-                        set_desired_objective(&mut st, None);
+                        let (wpos, wyaw) = compute_client_walk_approach(ppos, cpos);
+                        st.walk_target_pos = wpos;
+                        st.walk_target_yaw = wyaw;
                     }
-                } else {
-                    HAS_SCRIPT_WORK.store(true, Ordering::Release);
+
+                    let arrived_on_foot = ped_current_vehicle(st.client_ped).is_none() && d_ped <= 3.6;
+                    let player_walked_up = d_ped <= 3.6
+                        || d_veh <= 4.0
+                        || (st.client_veh != 0 && in_veh == Some(st.client_veh));
+                    if arrived_on_foot || player_walked_up {
+                        st.solicit = SolicitPhase::ClientWaiting;
+                        st.client_entered_phase_ms = now;
+                        st.last_drive_cmd_ms = 0;
+                        set_desired_objective(
+                            &mut st,
+                            Some("Talk to the ~COLOR_MISSION_SIDE~client~s~ to negotiate."),
+                        );
+                        undress::request_toast(
+                            "CLIENT READY",
+                            "Press [Y/E] to negotiate, or [X/G] to wave him off.",
+                            4.0,
+                        );
+                        tracing::info!(
+                            "intimacy[escort]: client reached Lucia (d_ped={d_ped:.1}m, d_veh={d_veh:.1}m, on_foot={}, walk_up={}) -> ClientWaiting",
+                            ped_current_vehicle(st.client_ped).is_none(),
+                            st.client_veh == 0,
+                        );
+                        HAS_SCRIPT_WORK.store(true, Ordering::Release);
+                    } else if elapsed >= 32_000 || (d_ped > 85.0 && (d_veh > 85.0 || st.client_veh == 0)) {
+                        tracing::info!(
+                            "intimacy[escort]: walking client timed out (d_ped={d_ped:.1}m, d_veh={d_veh:.1}m) -> releasing"
+                        );
+                        release_client_inner(&mut st, true, now);
+                        if st.dance_mode == DanceMode::StreetTwerk {
+                            st.solicit = SolicitPhase::Soliciting;
+                            st.solicit_started_ms = now;
+                            st.last_traffic_scan_ms = now;
+                        } else {
+                            st.solicit = SolicitPhase::Idle;
+                        }
+                        if st.solicit == SolicitPhase::Idle {
+                            set_desired_objective(&mut st, None);
+                        }
+                    } else {
+                        HAS_SCRIPT_WORK.store(true, Ordering::Release);
+                    }
                 }
             }
         }
         SolicitPhase::ClientWaiting => {
+            let veh_lost = st.client_veh != 0 && !is_vehicle_live(st.client_veh);
             if !is_ped_live(st.client_ped)
                 || is_ped_dead_or_dying(st.client_ped)
-                || !is_vehicle_live(st.client_veh)
+                || veh_lost
             {
                 release_client_inner(&mut st, false, now);
                 st.solicit = SolicitPhase::Idle;
                 set_desired_objective(&mut st, None);
-            } else if let (Some(cpos), Some(vpos)) =
-                (entity_world_pos(st.client_ped), entity_world_pos(st.client_veh))
-            {
+            } else if let Some(cpos) = entity_world_pos(st.client_ped) {
+                let vpos_opt = if st.client_veh != 0 {
+                    entity_world_pos(st.client_veh)
+                } else {
+                    None
+                };
                 let d_ped = ppos.dist_2d(cpos);
-                let d_veh = ppos.dist_2d(vpos);
+                let d_veh = vpos_opt.map(|v| ppos.dist_2d(v)).unwrap_or(f32::MAX);
                 let d_near = d_ped.min(d_veh);
                 st.desired_blip_pos = Some((cpos, "Client", false));
                 if d_near > 50.0 || now.saturating_sub(st.client_entered_phase_ms) >= 90_000 {
@@ -3015,18 +3293,23 @@ pub fn tick_frame(
                     release_client_inner(&mut st, false, now);
                     st.solicit = SolicitPhase::Idle;
                     set_desired_objective(&mut st, None);
-                } else if in_veh == Some(st.client_veh) || (d_near <= 4.8 && p_primary) {
+                } else if (st.client_veh != 0 && in_veh == Some(st.client_veh))
+                    || (d_near <= 4.8 && p_primary)
+                {
                     st.solicit = SolicitPhase::Negotiating;
                     st.client_entered_phase_ms = now;
                     crate::native_ui::open_street_escort_modal(
                         RATE_KEEP_OUTFIT_USD,
                         RATE_NAKED_USD,
+                        st.client_veh == 0,
                     );
                 } else if d_near <= 4.8 && p_secondary {
                     tracing::info!("intimacy[escort]: player waved off waiting client");
                     release_client_inner(&mut st, true, now);
                     if st.dance_mode == DanceMode::StreetTwerk && SOLICIT_ENABLED.load(Ordering::Relaxed) {
                         st.solicit = SolicitPhase::Soliciting;
+                        st.solicit_started_ms = now;
+                        st.last_traffic_scan_ms = now;
                         set_desired_objective(
                             &mut st,
                             Some("Twerk by the street to attract a ~COLOR_MISSION_SIDE~client~s~."),
@@ -3662,6 +3945,8 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
             st.spawn_target_veh = 0;
             st.solicit = SolicitPhase::Soliciting;
             st.client_entered_phase_ms = now_ms;
+            st.solicit_started_ms = now_ms;
+            st.last_traffic_scan_ms = now_ms;
         } else {
             let arch = STREET_CLIENT_ROSTER[st.spawn_roster_idx % STREET_CLIENT_ROSTER.len()];
             let model_idx_opt = st
@@ -3762,6 +4047,8 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                             st.spawn_roster_idx = st.spawn_roster_idx.wrapping_add(1);
                             st.solicit = SolicitPhase::Soliciting;
                             st.client_entered_phase_ms = now_ms;
+                            st.solicit_started_ms = now_ms;
+                            st.last_traffic_scan_ms = now_ms;
                         }
                     }
                 }
@@ -4158,11 +4445,13 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
     // 9) Active Street Client AI Commands (`ClientApproaching`, `ClientWaiting`, `FollowToCar`, `DrivingToSpot`, `Parking`)
     let c_ped = st.client_ped;
     let c_veh = st.client_veh;
-    if c_ped != 0 && c_veh != 0 && is_ped_live(c_ped) && is_vehicle_live(c_veh) {
+    if c_ped != 0 && is_ped_live(c_ped) && (c_veh == 0 || is_vehicle_live(c_veh)) {
         if !st.client_configured {
             st.client_configured = true;
             let (rb, ra, blk) = unsafe {
-                let _ = unlock_vehicle_doors_locked(c_veh);
+                if c_veh != 0 {
+                    let _ = unlock_vehicle_doors_locked(c_veh);
+                }
                 let rel = configure_escort_client_ped_locked(c_ped, true);
                 // Keep Taxi driver config flag 180 = false while approaching/exiting/re-entering
                 // (`d2601e252151e04b` `0x3d42a8`). Do NOT set lock flag 44 until the client is back
@@ -5167,5 +5456,30 @@ mod tests {
         // Natural indoor framing stays within 1.15m..2.45m even if extreme dist is passed
         let far = compute_pole_script_cam_pose(focus, floor_z, floor_z + 4.80, 0.0, 0.05, 5.0);
         assert!(far.dist(focus) <= 2.46);
+    }
+
+    #[test]
+    fn twerk_outfit_stage_improves_visibility_speed_and_chance() {
+        let clothed = twerk_notice_profile(SoloOutfitStage::Clothed);
+        let top_off = twerk_notice_profile(SoloOutfitStage::TopOff);
+        let nude = twerk_notice_profile(SoloOutfitStage::FullNude);
+        assert!(top_off.min_delay_ms < clothed.min_delay_ms);
+        assert!(nude.min_delay_ms < top_off.min_delay_ms);
+        assert!(top_off.chance_pct > clothed.chance_pct);
+        assert!(nude.chance_pct > top_off.chance_pct);
+        assert!(top_off.parked_spawn_delay_ms < clothed.parked_spawn_delay_ms);
+        assert!(nude.parked_spawn_delay_ms < top_off.parked_spawn_delay_ms);
+        assert!(nude.chance_pct <= 100);
+    }
+
+    #[test]
+    fn ambient_proposal_chance_is_club_biased_and_rare() {
+        assert!(ambient_proposal_chance_pct(true) > ambient_proposal_chance_pct(false));
+        assert!(ambient_proposal_chance_pct(true) <= 10);
+        let mut declined = Vec::new();
+        assert!(!is_ambient_ped_declined(&mut declined, 0x1234, 1_000));
+        record_ambient_ped_declined(&mut declined, 0x1234, 1_000);
+        assert!(is_ambient_ped_declined(&mut declined, 0x1234, 1_000 + AMBIENT_DECLINED_PED_COOLDOWN_MS - 1));
+        assert!(!is_ambient_ped_declined(&mut declined, 0x1234, 1_000 + AMBIENT_DECLINED_PED_COOLDOWN_MS + 1));
     }
 }

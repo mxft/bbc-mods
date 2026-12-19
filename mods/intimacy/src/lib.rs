@@ -88,6 +88,8 @@ use crate::rva::{
 
 static START_INSTANT: OnceLock<Instant> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static AMBIENT_PROPOSALS_ENABLED: AtomicBool = AtomicBool::new(true);
+static AMBIENT_FAST_MODE: OnceLock<bool> = OnceLock::new();
 static AUTO_UNDRESS: AtomicBool = AtomicBool::new(true);
 static SCENE_TOASTS: AtomicBool = AtomicBool::new(true);
 static PACKS: OnceLock<Mutex<Vec<AnimPack>>> = OnceLock::new();
@@ -96,6 +98,14 @@ static SELECTED_STAGE: AtomicUsize = AtomicUsize::new(0);
 /// Which keybind block the Intimacy pause menu is showing.
 /// `0` = Keyboard & Mouse, `1` = Controller. Session-only: not written to mods.ini or intimacy-keys.ini.
 static DEVICE_VIEW: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn ambient_propositions_enabled() -> bool {
+    AMBIENT_PROPOSALS_ENABLED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn ambient_fast_mode() -> bool {
+    *AMBIENT_FAST_MODE.get_or_init(|| std::env::var("BBC_AMBIENT_FAST").is_ok_and(|v| v == "1"))
+}
 
 fn device_view_get() -> usize {
     DEVICE_VIEW.load(Ordering::Relaxed).min(1)
@@ -2063,6 +2073,14 @@ fn register_switches() {
         help: "When Lucia twerks outdoors by a road, a passing male NPC driver can pull up, negotiate a rate, drive to a secluded spot, engage in car sex, and pay real Wallet cash.",
         get: escort::solicit_enabled,
         set: escort::set_solicit_enabled,
+    });
+    register(Switch {
+        group: "Intimacy",
+        key: "intimacy.ambient_propositions",
+        label: "Ambient NPC Propositions",
+        help: "Nearby men occasionally walk up to Lucia with an offer in clubs or on the street; rarely, a woman approaches Jason herself in clubs. Turn OFF for player-initiated only.",
+        get: || AMBIENT_PROPOSALS_ENABLED.load(Ordering::Relaxed),
+        set: |on| AMBIENT_PROPOSALS_ENABLED.store(on, Ordering::Relaxed),
     });
     register(Switch {
         group: "Intimacy",
