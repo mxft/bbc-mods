@@ -1,7 +1,7 @@
-//! The "Mod Settings" screen's contents: every mod's live on/off switches, registered by the
-//! mods themselves at start. A switch acts at once (the mod's own `set`) and the choices are kept
-//! in `mods.ini`, read back at the next start. The file is `BBC_MODS_INI` if set, else
-//! `mods.ini` in the folder above the launcher's executable.
+//! The "Mod Settings" screen's contents: every mod's live switches, sliders and choices, registered
+//! by the mods themselves at start. A switch or slider acts at once (the mod's own `set`) and its
+//! value is kept in `mods.ini`, read back at the next start. The file is `BBC_MODS_INI` if set,
+//! else `mods.ini` in the folder above the launcher's executable.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -56,6 +56,86 @@ impl SwitchEntry {
 }
 
 static SWITCHES: Mutex<Vec<SwitchEntry>> = Mutex::new(Vec::new());
+
+/// One numeric slider of a mod (a native slider bar, persisted as an integer in `mods.ini`).
+#[derive(Clone, Copy)]
+pub struct Slider {
+    /// The mod's name: its tab on the screen (shared with its switches and choices, if any).
+    pub group: &'static str,
+    /// Unique key, also its `mods.ini` key.
+    pub key: &'static str,
+    pub label: &'static str,
+    /// One line of help.
+    pub help: &'static str,
+    pub min: i32,
+    pub max: i32,
+    pub step: i32,
+    /// Unit appended to every value shown in the label and on the bar (for example `"%"`).
+    pub suffix: &'static str,
+    /// Maps an older on/off `mods.ini` value (`1` / `on` / `true`) to a slider strength.
+    pub legacy_on: Option<i32>,
+    /// The slider's value now.
+    pub get: fn() -> i32,
+    /// Sets the value; the mod reacts at once.
+    pub set: fn(i32),
+}
+
+#[derive(Clone, Copy)]
+pub struct SliderEntry {
+    pub group: &'static str,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub min: i32,
+    pub max: i32,
+    pub step: i32,
+    pub suffix: &'static str,
+    pub legacy_on: Option<i32>,
+    pub get: fn() -> i32,
+    pub set: fn(i32),
+}
+
+impl SliderEntry {
+    fn step(self) -> i32 {
+        self.step.max(1)
+    }
+
+    fn max_steps(self) -> usize {
+        (self.max.max(self.min).saturating_sub(self.min) / self.step()) as usize
+    }
+
+    pub fn value_at(self, index: usize) -> i32 {
+        let i = index.min(self.max_steps()).min(i32::MAX as usize) as i32;
+        self.min.saturating_add(i.saturating_mul(self.step()))
+    }
+
+    pub fn index_of(self, value: i32) -> usize {
+        let step = self.step();
+        let top = self.value_at(self.max_steps());
+        let offset = value.clamp(self.min, top).saturating_sub(self.min);
+        ((offset + step / 2) / step).clamp(0, self.max_steps().min(i32::MAX as usize) as i32) as usize
+    }
+
+    pub fn values(self) -> Vec<String> {
+        (0..=self.max_steps())
+            .map(|i| format!("{}{}", self.value_at(i), self.suffix))
+            .collect()
+    }
+
+    pub fn get(self) -> i32 {
+        (self.get)()
+    }
+
+    pub fn set(self, value: i32) {
+        (self.set)(value)
+    }
+
+    fn normalize(self, value: i32) -> i32 {
+        self.value_at(self.index_of(value))
+    }
+}
+
+static SLIDERS: Mutex<Vec<SliderEntry>> = Mutex::new(Vec::new());
 
 /// One multi-value row of a mod (a selector: Left / Right step through `values`). The mod keeps its own value (it is
 /// not written to `mods.ini`); the screen reads `values` and `get` each time it is built, so the list may change.
@@ -189,11 +269,12 @@ fn register_choice_entry(entry: ChoiceEntry) {
     }
 }
 
-/// Every tab: (group, its switches, its choices), groups in registration order.
-pub fn tabs() -> Vec<(&'static str, Vec<SwitchEntry>, Vec<ChoiceEntry>)> {
+/// Every tab: (group, its switches, its choices, its sliders), groups in registration order.
+pub fn tabs() -> Vec<(&'static str, Vec<SwitchEntry>, Vec<ChoiceEntry>, Vec<SliderEntry>)> {
     let order = ORDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let switches = switches().clone();
     let choices = CHOICES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let sliders = SLIDERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     order
         .into_iter()
         .map(|g| {
@@ -201,9 +282,55 @@ pub fn tabs() -> Vec<(&'static str, Vec<SwitchEntry>, Vec<ChoiceEntry>)> {
                 g,
                 switches.iter().filter(|s| s.group == g).copied().collect(),
                 choices.iter().filter(|c| c.group == g).copied().collect(),
+                sliders.iter().filter(|s| s.group == g).copied().collect(),
             )
         })
         .collect()
+}
+
+/// Sets a slider by its value index; false for an unknown key or index.
+pub fn set_slider_index(key: &str, index: usize) -> bool {
+    let found = SLIDERS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|s| s.key == key).copied();
+    let Some(s) = found else {
+        return false;
+    };
+    if index > s.max_steps() {
+        return false;
+    }
+    let value = s.value_at(index);
+    if s.get() != value {
+        s.set(value);
+        tracing::info!("mod settings: {key} = {value}{}", s.suffix);
+        wake_saver();
+    }
+    true
+}
+
+/// Registers a mod's numeric slider (call from the mod's install), applying its `mods.ini` value if any.
+pub fn register_slider(slider: Slider) {
+    let entry = SliderEntry {
+        group: slider.group,
+        key: slider.key,
+        label: slider.label,
+        help: slider.help,
+        min: slider.min,
+        max: slider.max,
+        step: slider.step,
+        suffix: slider.suffix,
+        legacy_on: slider.legacy_on,
+        get: slider.get,
+        set: slider.set,
+    };
+    note_group(entry.group);
+    if let Some(raw) = saved_raw_value(entry.key) {
+        entry.set(parse_slider_value(&raw, entry));
+    }
+    let mut list = SLIDERS.lock().unwrap_or_else(|e| e.into_inner());
+    if !list.iter().any(|s| s.key == entry.key) {
+        list.push(entry);
+    }
+    drop(list);
+    start_saver();
 }
 
 /// Sets a choice by key; false for an unknown key or index.
@@ -319,7 +446,7 @@ pub fn resolved_ini_path() -> Option<PathBuf> {
     ini_path()
 }
 
-fn saved_value(key: &str) -> Option<bool> {
+fn saved_raw_value(key: &str) -> Option<String> {
     let text = std::fs::read_to_string(ini_path()?).ok()?;
     for line in text.lines() {
         let line = line.trim();
@@ -329,19 +456,44 @@ fn saved_value(key: &str) -> Option<bool> {
         if let Some((k, v)) = line.split_once('=')
             && k.trim() == key
         {
-            let v = v.trim();
-            return Some(v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+            return Some(v.trim().to_owned());
         }
     }
     None
 }
 
+fn saved_value(key: &str) -> Option<bool> {
+    let v = saved_raw_value(key)?;
+    Some(v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
+fn parse_slider_value(raw: &str, entry: SliderEntry) -> i32 {
+    let raw = raw.trim();
+    if let Some(legacy_on) = entry.legacy_on {
+        if raw == "1" || raw.eq_ignore_ascii_case("on") || raw.eq_ignore_ascii_case("true") {
+            return entry.normalize(legacy_on);
+        }
+        if raw == "0" || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("false") {
+            return entry.normalize(entry.min);
+        }
+    }
+    raw.parse::<i32>()
+        .map(|v| entry.normalize(v))
+        .unwrap_or_else(|_| entry.normalize(entry.get()))
+}
+
 fn text() -> String {
     let mut out = String::from("; Mod Settings (pause menu > Mod Settings). 1 = on, 0 = off. Written by the game.\n");
-    for (group, list) in groups() {
+    for (group, list, _choices, sliders) in tabs() {
+        if list.is_empty() && sliders.is_empty() {
+            continue;
+        }
         out.push_str(&format!("\n; {group}\n"));
         for s in list {
             out.push_str(&format!("{} = {}\n", s.key, u8::from(s.get())));
+        }
+        for s in sliders {
+            out.push_str(&format!("{} = {}\n", s.key, s.get()));
         }
     }
     out
@@ -400,6 +552,43 @@ fn wake_saver() {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn slider_formats_values_and_maps_legacy_bool_settings() {
+        fn get() -> i32 {
+            100
+        }
+        fn set(_: i32) {}
+        let entry = SliderEntry {
+            group: "Test",
+            key: "test.jiggle",
+            label: "Jiggle",
+            help: "",
+            min: 0,
+            max: 200,
+            step: 5,
+            suffix: "%",
+            legacy_on: Some(100),
+            get,
+            set,
+        };
+        let values = entry.values();
+        assert_eq!(values.len(), 41);
+        assert_eq!(values[0], "0%");
+        assert_eq!(values[20], "100%");
+        assert_eq!(values[40], "200%");
+        assert_eq!(entry.index_of(100), 20);
+        assert_eq!(entry.value_at(20), 100);
+        assert_eq!(entry.index_of(57), 11);
+        assert_eq!(entry.value_at(999), 200);
+        assert_eq!(parse_slider_value("1", entry), 100);
+        assert_eq!(parse_slider_value("on", entry), 100);
+        assert_eq!(parse_slider_value("true", entry), 100);
+        assert_eq!(parse_slider_value("0", entry), 0);
+        assert_eq!(parse_slider_value("off", entry), 0);
+        assert_eq!(parse_slider_value("150", entry), 150);
+        assert_eq!(parse_slider_value("157", entry), 155);
+    }
 
     #[test]
     fn launcher_root_supports_vodka_flat_and_larp_bin_layouts() {

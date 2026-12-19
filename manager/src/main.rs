@@ -728,10 +728,11 @@ fn read_switches(ini: &Path) -> BTreeMap<String, bool> {
         }
         if let Some((k, v)) = line.split_once('=') {
             let v = v.trim();
-            out.insert(
-                k.trim().to_owned(),
-                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"),
-            );
+            let on = v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.parse::<i64>().is_ok_and(|n| n != 0);
+            out.insert(k.trim().to_owned(), on);
         }
     }
     out
@@ -3833,6 +3834,12 @@ mod tests {
         assert_eq!(s.get("classic_mode.free_combat"), Some(&false));
         assert_eq!(s.get("classic_mode.free_karma"), Some(&false));
         assert_eq!(s.get("other.on"), Some(&true));
+        let with_slider = fs::read_to_string(&ini).unwrap()
+            + "intimacy.breast_physics = 150\nintimacy.butt_physics = 0\n";
+        fs::write(&ini, with_slider).unwrap();
+        let s = read_switches(&ini);
+        assert_eq!(s.get("intimacy.breast_physics"), Some(&true));
+        assert_eq!(s.get("intimacy.butt_physics"), Some(&false));
         let text = fs::read_to_string(&ini).unwrap();
         assert_eq!(text.matches("; Classic Mode").count(), 1);
         fs::remove_dir_all(&dir).unwrap();

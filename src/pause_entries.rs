@@ -825,7 +825,7 @@ unsafe fn inject_entries(base: usize) -> bool {
     let mut added = 0u32;
     let mut counts = [0usize; 1];
     for (k, (hash, app)) in ENTRIES.iter().enumerate() {
-        if *app == APP_MODS && switches::groups().is_empty() {
+        if *app == APP_MODS && switches::tabs().is_empty() {
             continue;
         }
         let button = if !present[k].is_null() {
@@ -1312,5 +1312,5 @@ pub fn install(base: usize) {
         swapped.push((slot, prev));
         placed += 1;
     }
-    tracing::info!(mod_tabs = switches::groups().len(), "pause entries: {placed}/8 hooks placed");
+    tracing::info!(mod_tabs = switches::tabs().len(), "pause entries: {placed}/8 hooks placed");
 }
