@@ -226,16 +226,23 @@ const PED_STANDING_HALF_HEIGHT: f32 = 0.965;
 // Jason — Native Strip Club Patron Happy Ending Overlay
 // ============================================================================
 
-const PATRON_HAPPY_ENDING_LABEL: &str = "Accept Happy Ending (+$250)";
+const PATRON_HAPPY_ENDING_PAID_LABEL: &str = "Accept Happy Ending (+$250)";
+const PATRON_HAPPY_ENDING_FREE_LABEL: &str = "Accept FREE Happy Ending";
 const PATRON_TIPS_FOR_OFFER: u32 = 4;
 const PATRON_TIP_MAX_USD: i64 = 500;
 const PATRON_WALLET_POLL_MS: u64 = 120;
 const PATRON_SESSION_LOST_GRACE_MS: u64 = 1_500;
+const PATRON_MIN_DANCE_MS: u64 = 2_500;
+const PATRON_ENCORE_STILL_MS: u64 = 650;
+const PATRON_ENCORE_WINDOW_MAX_MS: u64 = 8_500;
+const PATRON_MOTION_ON_MPS: f32 = 0.12;
+const PATRON_MOTION_EMA_ON_MPS: f32 = 0.08;
+const PATRON_STILL_MPS: f32 = 0.08;
+const PATRON_STILL_EMA_MPS: f32 = 0.05;
 const PATRON_BOOTH_ZONE_RADIUS_M: f32 = 3.40;
 const PATRON_DANCER_RANGE_M: f32 = 2.80;
 const PATRON_DANCER_CLOSE_RANGE_M: f32 = 1.90;
 const PATRON_DANCER_MAX_DZ_M: f32 = 1.70;
-const PATRON_HOLD_MS: u64 = 650;
 const PATRON_SCAN_INTERVAL_MS: u64 = 150;
 const PATRON_POST_SCENE_COOLDOWN_MS: u64 = 20_000;
 
@@ -248,6 +255,16 @@ struct ClubPatronState {
     last_wallet_cash: Option<i64>,
     last_wallet_check_ms: u64,
     last_candidate_seen_ms: u64,
+    dance_started_ms: u64,
+    dance_seen_motion: bool,
+    dance_motion_ema: f32,
+    last_dancer_pose: Option<Vec3>,
+    last_dancer_pose_ms: u64,
+    still_since_ms: u64,
+    encore_window_open: bool,
+    encore_window_started_ms: u64,
+    offer_free: bool,
+    last_motion_log_ms: u64,
     prompt_wanted: bool,
     pending_purchase: bool,
     pending_launch: bool,
@@ -271,6 +288,16 @@ impl ClubPatronState {
             last_wallet_cash: None,
             last_wallet_check_ms: 0,
             last_candidate_seen_ms: 0,
+            dance_started_ms: 0,
+            dance_seen_motion: false,
+            dance_motion_ema: 0.0,
+            last_dancer_pose: None,
+            last_dancer_pose_ms: 0,
+            still_since_ms: 0,
+            encore_window_open: false,
+            encore_window_started_ms: 0,
+            offer_free: false,
+            last_motion_log_ms: 0,
             prompt_wanted: false,
             pending_purchase: false,
             pending_launch: false,
@@ -331,6 +358,18 @@ fn patron_tip_counts_as_tip(drop_usd: i64) -> bool {
     (1..=PATRON_TIP_MAX_USD).contains(&drop_usd)
 }
 
+fn patron_offer_price_usd(tip_count: u32, venue: &ClubVenue) -> u32 {
+    if tip_count >= PATRON_TIPS_FOR_OFFER { 0 } else { venue.upsell_bonus_usd }
+}
+
+fn patron_offer_label(tip_count: u32) -> &'static str {
+    if tip_count >= PATRON_TIPS_FOR_OFFER {
+        PATRON_HAPPY_ENDING_FREE_LABEL
+    } else {
+        PATRON_HAPPY_ENDING_PAID_LABEL
+    }
+}
+
 fn patron_reset_session(ps: &mut ClubPatronState) {
     ps.session_active = false;
     ps.tip_count = 0;
@@ -340,6 +379,16 @@ fn patron_reset_session(ps: &mut ClubPatronState) {
     ps.last_candidate_seen_ms = 0;
     ps.last_wallet_cash = None;
     ps.last_wallet_check_ms = 0;
+    ps.dance_started_ms = 0;
+    ps.dance_seen_motion = false;
+    ps.dance_motion_ema = 0.0;
+    ps.last_dancer_pose = None;
+    ps.last_dancer_pose_ms = 0;
+    ps.still_since_ms = 0;
+    ps.encore_window_open = false;
+    ps.encore_window_started_ms = 0;
+    ps.offer_free = false;
+    ps.last_motion_log_ms = 0;
     ps.prompt_wanted = false;
 }
 
@@ -392,7 +441,6 @@ fn patron_on_scene_stopped(user_exit: bool) {
 
 /// Monitors Wallet cash drops during the native private dance to count tips.
 fn patron_monitor_tips(now_ms: u64) {
-    let mut offer_now = false;
     let mut tip_event: Option<(i64, i64, u32)> = None;
     {
         let Ok(mut ps) = PATRON_STATE.lock() else { return };
@@ -413,14 +461,6 @@ fn patron_monitor_tips(now_ms: u64) {
                 if patron_tip_counts_as_tip(drop) {
                     ps.tip_count = ps.tip_count.saturating_add(1);
                     tip_event = Some((drop, cur, ps.tip_count));
-                    if ps.tip_count == PATRON_TIPS_FOR_OFFER
-                        && ps.dancer_ped != 0
-                        && is_ped_live(ps.dancer_ped)
-                        && !is_ped_dead_or_dying(ps.dancer_ped)
-                    {
-                        ps.prompt_wanted = true;
-                        offer_now = true;
-                    }
                 }
             }
         }
@@ -430,31 +470,37 @@ fn patron_monitor_tips(now_ms: u64) {
         tracing::info!(
             "intimacy[club-patron]: tip detected (-${drop}, wallet=${cur}, tips={count}/{PATRON_TIPS_FOR_OFFER})"
         );
-    }
-    if offer_now {
-        tracing::info!(
-            "intimacy[club-patron]: {} tips reached -> dancer offers VIP Happy Ending",
-            PATRON_TIPS_FOR_OFFER
-        );
-        undress::request_toast(
-            "SHE'S IMPRESSED",
-            "She's offering you a VIP Happy Ending!",
-            4.0,
-        );
+        if count == PATRON_TIPS_FOR_OFFER {
+            tracing::info!(
+                "intimacy[club-patron]: {} tips reached -> finish the dance for a FREE Happy Ending offer",
+                PATRON_TIPS_FOR_OFFER
+            );
+            undress::request_toast(
+                "SHE'S IMPRESSED",
+                "She's impressed - finish the dance for a special offer.",
+                3.5,
+            );
+        }
     }
 }
 
 /// Runs on the script thread under RVA_NATIVES_LOCK: syncs the patron prompt and handles cash payment.
 unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
     patron_monitor_tips(now_ms);
-    let (want_prompt, pending_purchase) = {
+    let (want_prompt, pending_purchase, offer_free, offer_label, tip_count) = {
         let Ok(ps) = PATRON_STATE.lock() else { return };
-        (ps.prompt_wanted, ps.pending_purchase)
+        (
+            ps.prompt_wanted,
+            ps.pending_purchase,
+            ps.offer_free,
+            patron_offer_label(ps.tip_count),
+            ps.tip_count,
+        )
     };
 
     if want_prompt {
         if !PATRON_PROMPT_SHOWN.load(Ordering::Acquire) {
-            if crate::prompt::set_escort_prompts(None, Some(PATRON_HAPPY_ENDING_LABEL), None) {
+            if crate::prompt::set_escort_prompts(None, Some(offer_label), None) {
                 PATRON_PROMPT_OWNED.store(true, Ordering::Release);
                 PATRON_PROMPT_SHOWN.store(true, Ordering::Release);
                 PROMPT_CLEAR_PENDING.store(false, Ordering::Release);
@@ -485,7 +531,6 @@ unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
         (ps.dancer_ped, ps.booth_idx)
     };
     let venue = &CLUB_VENUES[0];
-    let price = venue.upsell_bonus_usd;
     if dancer_ped == 0
         || !is_ped_live(dancer_ped)
         || is_ped_dead_or_dying(dancer_ped)
@@ -497,6 +542,20 @@ unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
         patron_sync_work_flag();
         return;
     }
+    if offer_free {
+        if let Ok(mut ps) = PATRON_STATE.lock() {
+            ps.prompt_wanted = false;
+            patron_reset_session(&mut ps);
+            ps.pending_launch = true;
+            ps.cooldown_until_ms = now_ms.saturating_add(PATRON_POST_SCENE_COOLDOWN_MS);
+        }
+        tracing::info!(
+            "intimacy[club-patron]: free VIP Happy Ending claimed (tips >= {PATRON_TIPS_FOR_OFFER}) -> queued VISF booth scene (dancer={dancer_ped:#x}, booth={booth_idx})"
+        );
+        patron_sync_work_flag();
+        return;
+    }
+    let price = patron_offer_price_usd(tip_count, venue);
     let wallet = unsafe { snapshot_player_cash_locked() };
     let enough = wallet.is_some_and(|s| s.sp_96f2 >= price as i64);
     if !enough {
@@ -636,6 +695,7 @@ fn tick_jason_patron_frame(
         .lock()
         .map(|ps| now.saturating_sub(ps.last_scan_ms) >= PATRON_SCAN_INTERVAL_MS)
         .unwrap_or(false);
+    let mut encore_toast: Option<(bool, u32)> = None;
     if scan_due {
         if let Ok(mut ps) = PATRON_STATE.lock() {
             ps.last_scan_ms = now;
@@ -688,13 +748,17 @@ fn tick_jason_patron_frame(
                 }
                 if let Some((ped, _handle, d, cz, _score)) = best_dancer {
                     let booth_idx = booth_found.unwrap_or(0);
-                    if !ps.session_active || ps.dancer_ped != ped || ps.booth_idx != booth_idx {
+                    let is_new_session =
+                        !ps.session_active || ps.dancer_ped != ped || ps.booth_idx != booth_idx;
+                    if is_new_session {
                         patron_reset_session(&mut ps);
                         ps.session_active = true;
                         ps.dancer_ped = ped;
                         ps.booth_idx = booth_idx;
                         ps.hold_since_ms = now;
                         ps.last_candidate_seen_ms = now;
+                        ps.dance_started_ms = now;
+                        ps.last_motion_log_ms = now;
                         ps.last_wallet_cash = None;
                         ps.last_wallet_check_ms = 0;
                         ps.tip_count = 0;
@@ -706,10 +770,92 @@ fn tick_jason_patron_frame(
                     } else {
                         ps.last_candidate_seen_ms = now;
                     }
-                    if ps.tip_count >= PATRON_TIPS_FOR_OFFER
-                        && now.saturating_sub(ps.hold_since_ms) >= PATRON_HOLD_MS
+
+                    // Track dancer pelvis/spine motion to detect the end-of-dance encore window.
+                    let pose = entity_bone_world_pos(ped, joaat32("SKEL_Pelvis"))
+                        .or_else(|| entity_bone_world_pos(ped, joaat32("SKEL_Spine2")))
+                        .or_else(|| entity_world_pos(ped));
+                    if let Some(pose) = pose {
+                        if !is_new_session && ps.last_dancer_pose_ms != 0 {
+                            let dt = (now.saturating_sub(ps.last_dancer_pose_ms) as f32 / 1000.0).max(0.01);
+                            if let Some(prev) = ps.last_dancer_pose {
+                                let speed = pose.dist(prev) / dt;
+                                ps.dance_motion_ema = ps.dance_motion_ema * 0.60 + speed * 0.40;
+                                if speed > PATRON_MOTION_ON_MPS || ps.dance_motion_ema > PATRON_MOTION_EMA_ON_MPS {
+                                    ps.dance_seen_motion = true;
+                                    ps.still_since_ms = 0;
+                                    if ps.encore_window_open {
+                                        ps.encore_window_open = false;
+                                        ps.encore_window_started_ms = 0;
+                                        ps.prompt_wanted = false;
+                                        tracing::info!(
+                                            "intimacy[club-patron]: dancing resumed (speed={speed:.2}m/s) -> encore window closed"
+                                        );
+                                    }
+                                } else if speed < PATRON_STILL_MPS
+                                    && ps.dance_motion_ema < PATRON_STILL_EMA_MPS
+                                {
+                                    if ps.still_since_ms == 0 {
+                                        ps.still_since_ms = now;
+                                    }
+                                } else {
+                                    ps.still_since_ms = 0;
+                                }
+                            }
+                        }
+                        ps.last_dancer_pose = Some(pose);
+                        ps.last_dancer_pose_ms = now;
+                    } else {
+                        ps.last_dancer_pose = None;
+                        ps.last_dancer_pose_ms = 0;
+                    }
+
+                    let session_ms = now.saturating_sub(ps.dance_started_ms);
+                    if !ps.encore_window_open
+                        && ps.dance_seen_motion
+                        && session_ms >= PATRON_MIN_DANCE_MS
+                        && ps.still_since_ms != 0
+                        && now.saturating_sub(ps.still_since_ms) >= PATRON_ENCORE_STILL_MS
                     {
+                        ps.encore_window_open = true;
+                        ps.encore_window_started_ms = now;
+                        ps.offer_free = ps.tip_count >= PATRON_TIPS_FOR_OFFER;
                         ps.prompt_wanted = true;
+                        encore_toast = Some((ps.offer_free, ps.tip_count));
+                        tracing::info!(
+                            "intimacy[club-patron]: encore window opened dancer={ped:#x} dance_ms={session_ms} motion={:.3} tips={}/{PATRON_TIPS_FOR_OFFER} offer={} ",
+                            ps.dance_motion_ema,
+                            ps.tip_count,
+                            if ps.offer_free { "FREE" } else { "PAID($250)" }
+                        );
+                    }
+                    if ps.encore_window_open {
+                        if now.saturating_sub(ps.encore_window_started_ms) >= PATRON_ENCORE_WINDOW_MAX_MS {
+                            ps.encore_window_open = false;
+                            ps.prompt_wanted = false;
+                            ps.dance_seen_motion = false;
+                            ps.still_since_ms = 0;
+                            tracing::info!(
+                                "intimacy[club-patron]: encore offer window expired after {}ms",
+                                PATRON_ENCORE_WINDOW_MAX_MS
+                            );
+                        } else {
+                            ps.prompt_wanted = true;
+                        }
+                    } else if !ps.pending_purchase && !ps.pending_launch {
+                        ps.prompt_wanted = false;
+                    }
+                    if now.saturating_sub(ps.last_motion_log_ms) >= 5_000 {
+                        ps.last_motion_log_ms = now;
+                        tracing::info!(
+                            "intimacy[club-patron]: session dancer={ped:#x} tips={}/{} motion_ema={:.3} edge_motion={} still_ms={} window_open={}",
+                            ps.tip_count,
+                            PATRON_TIPS_FOR_OFFER,
+                            ps.dance_motion_ema,
+                            ps.dance_seen_motion,
+                            if ps.still_since_ms != 0 { now.saturating_sub(ps.still_since_ms) } else { 0 },
+                            ps.encore_window_open
+                        );
                     }
                 } else {
                     if ps.session_active
@@ -768,6 +914,24 @@ fn tick_jason_patron_frame(
                 patron_reset_session(&mut ps);
             }
         }
+    }
+    if let Some((offer_free, tip_count)) = encore_toast {
+        if offer_free {
+            undress::request_toast(
+                "SHE'S OFFERING",
+                "She's offering you a FREE VIP Happy Ending after those tips!",
+                4.0,
+            );
+        } else {
+            undress::request_toast(
+                "DANCE FINISHED",
+                "She's offering you a VIP Happy Ending (+$250).",
+                4.0,
+            );
+        }
+        tracing::info!(
+            "intimacy[club-patron]: dancer offers Happy Ending (free={offer_free}, tips={tip_count}/{PATRON_TIPS_FOR_OFFER})"
+        );
     }
 
     let should_poll = PATRON_STATE
@@ -4338,8 +4502,15 @@ mod tests {
     fn patron_happy_ending_detection_prefers_staff_dancers_and_booth_zones() {
         let joh = &CLUB_VENUES[0];
         assert_eq!(joh.upsell_bonus_usd, 250);
-        assert!(PATRON_HAPPY_ENDING_LABEL.contains("$250"));
+        assert!(PATRON_HAPPY_ENDING_PAID_LABEL.contains("$250"));
+        assert_eq!(PATRON_HAPPY_ENDING_FREE_LABEL, "Accept FREE Happy Ending");
         assert_eq!(PATRON_TIPS_FOR_OFFER, 4);
+        assert_eq!(patron_offer_price_usd(0, joh), 250);
+        assert_eq!(patron_offer_price_usd(3, joh), 250);
+        assert_eq!(patron_offer_price_usd(4, joh), 0);
+        assert_eq!(patron_offer_price_usd(9, joh), 0);
+        assert_eq!(patron_offer_label(3), PATRON_HAPPY_ENDING_PAID_LABEL);
+        assert_eq!(patron_offer_label(4), PATRON_HAPPY_ENDING_FREE_LABEL);
         assert!(patron_tip_counts_as_tip(1));
         assert!(patron_tip_counts_as_tip(250));
         assert!(patron_tip_counts_as_tip(500));
