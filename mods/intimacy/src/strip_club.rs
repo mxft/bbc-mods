@@ -226,7 +226,11 @@ const PED_STANDING_HALF_HEIGHT: f32 = 0.965;
 // Jason — Native Strip Club Patron Happy Ending Overlay
 // ============================================================================
 
-const PATRON_HAPPY_ENDING_LABEL: &str = "VIP Happy Ending (+$250)";
+const PATRON_HAPPY_ENDING_LABEL: &str = "Accept Happy Ending (+$250)";
+const PATRON_TIPS_FOR_OFFER: u32 = 4;
+const PATRON_TIP_MAX_USD: i64 = 500;
+const PATRON_WALLET_POLL_MS: u64 = 120;
+const PATRON_SESSION_LOST_GRACE_MS: u64 = 1_500;
 const PATRON_BOOTH_ZONE_RADIUS_M: f32 = 3.40;
 const PATRON_DANCER_RANGE_M: f32 = 2.80;
 const PATRON_DANCER_CLOSE_RANGE_M: f32 = 1.90;
@@ -239,6 +243,11 @@ struct ClubPatronState {
     dancer_ped: usize,
     booth_idx: usize,
     hold_since_ms: u64,
+    session_active: bool,
+    tip_count: u32,
+    last_wallet_cash: Option<i64>,
+    last_wallet_check_ms: u64,
+    last_candidate_seen_ms: u64,
     prompt_wanted: bool,
     pending_purchase: bool,
     pending_launch: bool,
@@ -257,6 +266,11 @@ impl ClubPatronState {
             dancer_ped: 0,
             booth_idx: 0,
             hold_since_ms: 0,
+            session_active: false,
+            tip_count: 0,
+            last_wallet_cash: None,
+            last_wallet_check_ms: 0,
+            last_candidate_seen_ms: 0,
             prompt_wanted: false,
             pending_purchase: false,
             pending_launch: false,
@@ -313,15 +327,28 @@ fn patron_dancer_score(distance_m: f32, cz_hash: Option<u32>) -> Option<f32> {
     Some(distance_m - if cz_hash.is_some() { 0.25 } else { 0.0 })
 }
 
+fn patron_tip_counts_as_tip(drop_usd: i64) -> bool {
+    (1..=PATRON_TIP_MAX_USD).contains(&drop_usd)
+}
+
+fn patron_reset_session(ps: &mut ClubPatronState) {
+    ps.session_active = false;
+    ps.tip_count = 0;
+    ps.dancer_ped = 0;
+    ps.booth_idx = 0;
+    ps.hold_since_ms = 0;
+    ps.last_candidate_seen_ms = 0;
+    ps.last_wallet_cash = None;
+    ps.last_wallet_check_ms = 0;
+    ps.prompt_wanted = false;
+}
+
 fn patron_clear_prompt(_reason: &str) {
     let had_prompt = if let Ok(mut ps) = PATRON_STATE.lock() {
-        let had = ps.prompt_wanted || ps.pending_purchase || ps.pending_launch;
-        ps.prompt_wanted = false;
+        let had = ps.prompt_wanted || ps.pending_purchase || ps.pending_launch || ps.session_active;
         ps.pending_purchase = false;
         ps.pending_launch = false;
-        ps.dancer_ped = 0;
-        ps.booth_idx = 0;
-        ps.hold_since_ms = 0;
+        patron_reset_session(&mut ps);
         had
     } else {
         false
@@ -334,7 +361,7 @@ fn patron_clear_prompt(_reason: &str) {
 fn patron_sync_work_flag() {
     let busy_state = PATRON_STATE
         .lock()
-        .map(|ps| ps.prompt_wanted || ps.pending_purchase || ps.pending_launch)
+        .map(|ps| ps.session_active || ps.prompt_wanted || ps.pending_purchase || ps.pending_launch)
         .unwrap_or(false);
     let shown = PATRON_PROMPT_SHOWN.load(Ordering::Acquire) || PATRON_PROMPT_OWNED.load(Ordering::Acquire);
     PATRON_WORK.store(busy_state || shown, Ordering::Release);
@@ -345,12 +372,9 @@ fn patron_on_scene_stopped(user_exit: bool) {
     let was_scene = if let Ok(mut ps) = PATRON_STATE.lock() {
         let was = ps.scene_active;
         ps.scene_active = false;
-        ps.prompt_wanted = false;
         ps.pending_purchase = false;
         ps.pending_launch = false;
-        ps.dancer_ped = 0;
-        ps.booth_idx = 0;
-        ps.hold_since_ms = 0;
+        patron_reset_session(&mut ps);
         ps.cooldown_until_ms = now.saturating_add(PATRON_POST_SCENE_COOLDOWN_MS);
         was
     } else {
@@ -366,8 +390,63 @@ fn patron_on_scene_stopped(user_exit: bool) {
     }
 }
 
+/// Monitors Wallet cash drops during the native private dance to count tips.
+fn patron_monitor_tips(now_ms: u64) {
+    let mut offer_now = false;
+    let mut tip_event: Option<(i64, i64, u32)> = None;
+    {
+        let Ok(mut ps) = PATRON_STATE.lock() else { return };
+        if !ps.session_active || ps.scene_active || ps.pending_purchase || ps.pending_launch {
+            return;
+        }
+        if now_ms.saturating_sub(ps.last_wallet_check_ms) < PATRON_WALLET_POLL_MS {
+            return;
+        }
+        ps.last_wallet_check_ms = now_ms;
+        let Some(snap) = (unsafe { snapshot_player_cash_locked() }) else {
+            return;
+        };
+        let cur = snap.sp_96f2;
+        if let Some(prev) = ps.last_wallet_cash {
+            if cur < prev {
+                let drop = prev - cur;
+                if patron_tip_counts_as_tip(drop) {
+                    ps.tip_count = ps.tip_count.saturating_add(1);
+                    tip_event = Some((drop, cur, ps.tip_count));
+                    if ps.tip_count == PATRON_TIPS_FOR_OFFER
+                        && ps.dancer_ped != 0
+                        && is_ped_live(ps.dancer_ped)
+                        && !is_ped_dead_or_dying(ps.dancer_ped)
+                    {
+                        ps.prompt_wanted = true;
+                        offer_now = true;
+                    }
+                }
+            }
+        }
+        ps.last_wallet_cash = Some(cur);
+    }
+    if let Some((drop, cur, count)) = tip_event {
+        tracing::info!(
+            "intimacy[club-patron]: tip detected (-${drop}, wallet=${cur}, tips={count}/{PATRON_TIPS_FOR_OFFER})"
+        );
+    }
+    if offer_now {
+        tracing::info!(
+            "intimacy[club-patron]: {} tips reached -> dancer offers VIP Happy Ending",
+            PATRON_TIPS_FOR_OFFER
+        );
+        undress::request_toast(
+            "SHE'S IMPRESSED",
+            "She's offering you a VIP Happy Ending!",
+            4.0,
+        );
+    }
+}
+
 /// Runs on the script thread under RVA_NATIVES_LOCK: syncs the patron prompt and handles cash payment.
 unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
+    patron_monitor_tips(now_ms);
     let (want_prompt, pending_purchase) = {
         let Ok(ps) = PATRON_STATE.lock() else { return };
         (ps.prompt_wanted, ps.pending_purchase)
@@ -441,8 +520,9 @@ unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
     let paid = unsafe { remove_player_cash_locked(price) }.map(|r| r.deducted_usd).unwrap_or(0);
     if paid > 0 {
         if let Ok(mut ps) = PATRON_STATE.lock() {
-            ps.pending_launch = true;
             ps.prompt_wanted = false;
+            patron_reset_session(&mut ps);
+            ps.pending_launch = true;
             ps.cooldown_until_ms = now_ms.saturating_add(PATRON_POST_SCENE_COOLDOWN_MS);
         }
         tracing::info!(
@@ -543,11 +623,8 @@ fn tick_jason_patron_frame(
         && crate::bootycall::active_companion_ped().is_none();
     if !gating_ok {
         if let Ok(mut ps) = PATRON_STATE.lock() {
-            if ps.prompt_wanted || ps.dancer_ped != 0 {
-                ps.prompt_wanted = false;
-                ps.dancer_ped = 0;
-                ps.booth_idx = 0;
-                ps.hold_since_ms = 0;
+            if ps.session_active || ps.prompt_wanted || ps.dancer_ped != 0 {
+                patron_reset_session(&mut ps);
             }
         }
         patron_sync_work_flag();
@@ -563,11 +640,8 @@ fn tick_jason_patron_frame(
         if let Ok(mut ps) = PATRON_STATE.lock() {
             ps.last_scan_ms = now;
             if now < ps.cooldown_until_ms {
-                if ps.prompt_wanted {
-                    ps.prompt_wanted = false;
-                    ps.dancer_ped = 0;
-                    ps.booth_idx = 0;
-                    ps.hold_since_ms = 0;
+                if ps.session_active || ps.prompt_wanted || ps.dancer_ped != 0 {
+                    patron_reset_session(&mut ps);
                 }
             } else if detect_current_club_venue(ppos).is_some() {
                 let mut booth_found: Option<usize> = None;
@@ -614,25 +688,43 @@ fn tick_jason_patron_frame(
                 }
                 if let Some((ped, _handle, d, cz, _score)) = best_dancer {
                     let booth_idx = booth_found.unwrap_or(0);
-                    if ps.dancer_ped != ped || ps.booth_idx != booth_idx {
+                    if !ps.session_active || ps.dancer_ped != ped || ps.booth_idx != booth_idx {
+                        patron_reset_session(&mut ps);
+                        ps.session_active = true;
                         ps.dancer_ped = ped;
                         ps.booth_idx = booth_idx;
                         ps.hold_since_ms = now;
+                        ps.last_candidate_seen_ms = now;
+                        ps.last_wallet_cash = None;
+                        ps.last_wallet_check_ms = 0;
+                        ps.tip_count = 0;
                         tracing::info!(
-                            "intimacy[club-patron]: candidate dancer ped={ped:#x} dist={d:.2}m cz={:#x} booth='{}' -> holding",
+                            "intimacy[club-patron]: private dance session started dancer={ped:#x} dist={d:.2}m cz={:#x} booth='{}' (tips 0/{PATRON_TIPS_FOR_OFFER})",
                             cz.unwrap_or(0),
                             venue.vip_booths[booth_idx].label
                         );
+                    } else {
+                        ps.last_candidate_seen_ms = now;
                     }
-                    if now.saturating_sub(ps.hold_since_ms) >= PATRON_HOLD_MS {
+                    if ps.tip_count >= PATRON_TIPS_FOR_OFFER
+                        && now.saturating_sub(ps.hold_since_ms) >= PATRON_HOLD_MS
+                    {
                         ps.prompt_wanted = true;
                     }
                 } else {
-                    if ps.prompt_wanted || ps.dancer_ped != 0 {
-                        ps.prompt_wanted = false;
-                        ps.dancer_ped = 0;
-                        ps.booth_idx = 0;
-                        ps.hold_since_ms = 0;
+                    if ps.session_active
+                        && booth_found.is_some()
+                        && now.saturating_sub(ps.last_candidate_seen_ms) <= PATRON_SESSION_LOST_GRACE_MS
+                    {
+                        // Keep the tip count through brief detection flickers while she is still near.
+                    } else if ps.session_active || ps.prompt_wanted || ps.dancer_ped != 0 {
+                        let had_tips = ps.tip_count;
+                        patron_reset_session(&mut ps);
+                        if had_tips > 0 {
+                            tracing::info!(
+                                "intimacy[club-patron]: private dance session ended/lost with {had_tips} tip(s) -> reset"
+                            );
+                        }
                     }
                     if let Some((ped, handle, d, dz, cz_val)) = closest_diag {
                         let booth_id = booth_found.map(|i| i as i32).unwrap_or(-1);
@@ -672,11 +764,8 @@ fn tick_jason_patron_frame(
                         }
                     }
                 }
-            } else if ps.prompt_wanted || ps.dancer_ped != 0 {
-                ps.prompt_wanted = false;
-                ps.dancer_ped = 0;
-                ps.booth_idx = 0;
-                ps.hold_since_ms = 0;
+            } else if ps.session_active || ps.prompt_wanted || ps.dancer_ped != 0 {
+                patron_reset_session(&mut ps);
             }
         }
     }
@@ -2291,8 +2380,8 @@ pub fn tick_frame(game_foreground: bool, game_paused: bool, scene_active: bool) 
         }
         if scene_active {
             if let Ok(mut ps) = PATRON_STATE.lock() {
-                ps.prompt_wanted = false;
                 ps.pending_purchase = false;
+                patron_reset_session(&mut ps);
             }
             patron_sync_work_flag();
             return;
@@ -4250,6 +4339,13 @@ mod tests {
         let joh = &CLUB_VENUES[0];
         assert_eq!(joh.upsell_bonus_usd, 250);
         assert!(PATRON_HAPPY_ENDING_LABEL.contains("$250"));
+        assert_eq!(PATRON_TIPS_FOR_OFFER, 4);
+        assert!(patron_tip_counts_as_tip(1));
+        assert!(patron_tip_counts_as_tip(250));
+        assert!(patron_tip_counts_as_tip(500));
+        assert!(!patron_tip_counts_as_tip(0));
+        assert!(!patron_tip_counts_as_tip(-20));
+        assert!(!patron_tip_counts_as_tip(501));
         let b1 = &joh.vip_booths[0];
         let b2 = &joh.vip_booths[1];
         let c1 = patron_booth_center(b1);

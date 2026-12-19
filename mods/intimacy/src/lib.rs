@@ -2094,7 +2094,7 @@ fn register_switches() {
         group: "Intimacy",
         key: "intimacy.club_happy_ending",
         label: "Jack of Hearts VIP Happy Ending (Jason)",
-        help: "When Jason is in a native Jack of Hearts VIP private dance with a dancer, show a prompt to add a VISF Happy Ending (+$250).",
+        help: "When Jason is in a native Jack of Hearts VIP private dance, tip the dancer 4+ times and she'll offer a VISF Happy Ending (+$250).",
         get: strip_club::patron_enabled,
         set: strip_club::set_patron_enabled,
     });
