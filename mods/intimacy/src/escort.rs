@@ -2615,7 +2615,7 @@ pub fn tick_frame(
                         3.5,
                     );
                 } else {
-                    undress::request_toast("TWERK", "Twerking! [Y/E] Next Style, [B] Stop", 3.0);
+                    undress::request_transient_toast("TWERK", "Twerking! [Y/E] Next Style, [B] Stop", 1.8);
                 }
                 tracing::info!(
                     "intimacy[dance]: started Street Twerk (indoors={indoors}, solicit={:?})",
@@ -2870,19 +2870,19 @@ pub fn tick_frame(
                         SoloOutfitStage::Clothed => {
                             if crate::strip_club::is_on_shift() {
                                 crate::strip_club::reapply_shift_outfit(player);
-                                undress::request_toast("OUTFIT", "Stage outfit restored", 2.0);
+                                undress::request_transient_toast("OUTFIT", "Stage outfit restored", 1.5);
                             } else {
                                 undress::request_restore_all();
-                                undress::request_toast("OUTFIT", "Outfit restored", 2.0);
+                                undress::request_transient_toast("OUTFIT", "Outfit restored", 1.5);
                             }
                         }
                         SoloOutfitStage::TopOff => {
                             undress::request_strip(player, StripLevel::Top, true);
-                            undress::request_toast("OUTFIT", "Top removed", 2.0);
+                            undress::request_transient_toast("OUTFIT", "Top removed", 1.5);
                         }
                         SoloOutfitStage::FullNude => {
                             undress::request_strip(player, StripLevel::Full, true);
-                            undress::request_toast("OUTFIT", "Full nude", 2.0);
+                            undress::request_transient_toast("OUTFIT", "Full nude", 1.5);
                         }
                     }
                 } else if p_cancel {

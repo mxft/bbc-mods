@@ -2863,18 +2863,18 @@ pub fn tick_frame(game_foreground: bool, game_paused: bool, scene_active: bool) 
                         match st.lap_strip {
                             LapStripStage::TopOff => {
                                 undress::request_strip(player, StripLevel::Top, true);
-                                undress::request_toast("VIP TEASE", "Top removed!", 2.5);
+                                undress::request_transient_toast("VIP TEASE", "Top removed!", 1.5);
                             }
                             LapStripStage::FullNude => {
                                 undress::request_strip(player, StripLevel::Full, true);
-                                undress::request_toast("VIP TEASE", "Fully nude!", 2.5);
+                                undress::request_transient_toast("VIP TEASE", "Fully nude!", 1.5);
                             }
                             LapStripStage::ShiftOutfit => {
                                 undress::request_restore_ped(player);
                                 if st.shift_outfit == ShiftOutfit::StageLingerie {
                                     st.pending_reapply_shift_outfit_at_ms = now.saturating_add(500);
                                 }
-                                undress::request_toast("VIP TEASE", "Stage outfit restored", 2.5);
+                                undress::request_transient_toast("VIP TEASE", "Stage outfit restored", 1.5);
                             }
                         }
                         st.phase = ClubPhase::LapDancing;
@@ -3984,7 +3984,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                         if ok_f.is_some() && ok_m.is_some() {
                             req.dispatched = true;
                             st.lap_active_anim = Some((req.dict_hash, req.clip_f_hash, req.clip_m_hash));
-                            undress::request_toast("LAP DANCE", req.label, 2.5);
+                            undress::request_transient_toast("LAP DANCE", req.label, 1.5);
                             tracing::info!(
                                 "intimacy[club]: playing paired 1m_1f clip '{}' ({})",
                                 req.label,

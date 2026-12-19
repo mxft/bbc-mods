@@ -775,6 +775,18 @@ struct ToastMsg {
     duration: f32,
 }
 
+const TRANSIENT_TOAST_QUIET_MS: u64 = 280;
+const TRANSIENT_TOAST_GAP_MS: u64 = 200;
+
+fn transient_toast_ready(now_ms: u64, pending_since_ms: u64, not_before_ms: u64) -> bool {
+    now_ms.saturating_sub(pending_since_ms) >= TRANSIENT_TOAST_QUIET_MS && now_ms >= not_before_ms
+}
+
+fn transient_toast_block_until(now_ms: u64, duration_secs: f32) -> u64 {
+    let dur_ms = (duration_secs.max(1.5) * 1000.0).ceil() as u64;
+    now_ms.saturating_add(dur_ms).saturating_add(TRANSIENT_TOAST_GAP_MS)
+}
+
 struct DressState {
     atomic_batches: VecDeque<AtomicClothBatch>,
     saved: Vec<(usize, Vec<Piece>)>,
@@ -786,6 +798,9 @@ struct DressState {
     prop_cmds: VecDeque<PropCmd>,
     hidden_objects: Vec<usize>,
     toasts: VecDeque<ToastMsg>,
+    pending_transient_toast: Option<ToastMsg>,
+    transient_pending_since_ms: u64,
+    transient_not_before_ms: u64,
     modal_cmds: VecDeque<ModalCmd>,
 }
 
@@ -800,6 +815,9 @@ static STATE: Mutex<DressState> = Mutex::new(DressState {
     prop_cmds: VecDeque::new(),
     hidden_objects: Vec::new(),
     toasts: VecDeque::new(),
+    pending_transient_toast: None,
+    transient_pending_since_ms: 0,
+    transient_not_before_ms: 0,
     modal_cmds: VecDeque::new(),
 });
 
@@ -1394,6 +1412,18 @@ pub fn request_toast(title: &str, body: &str, duration_secs: f32) {
     HAS_WORK.store(true, Ordering::Release);
 }
 
+/// Latest-wins transient action feedback toast (stage/camera/speed/outfit/nudge/lap moves).
+/// Debounces rapid inputs and never overlaps a previous transient toast, so repeated actions
+/// cannot build up a minutes-long native feed queue.
+pub fn request_transient_toast(title: &str, body: &str, duration_secs: f32) {
+    let Ok(t) = CString::new(title.replace('\0', "")) else { return };
+    let Ok(b) = CString::new(body.replace('\0', "")) else { return };
+    let Ok(mut st) = STATE.lock() else { return };
+    st.pending_transient_toast = Some(ToastMsg { title: t, body: b, duration: duration_secs.clamp(1.5, 2.5) });
+    st.transient_pending_since_ms = crate::now_ms();
+    HAS_WORK.store(true, Ordering::Release);
+}
+
 /// Queues opening the game's native Modal Choice Dialog (Channel 7) on the script thread.
 pub fn request_open_modal(title: u32, body: u32, accept: u32, option: u32, back: u32) {
     let Ok(mut st) = STATE.lock() else { return };
@@ -1496,6 +1526,7 @@ pub fn request_restore_all() {
         || !st.prop_cmds.is_empty()
         || !st.hidden_objects.is_empty()
         || !st.toasts.is_empty()
+        || st.pending_transient_toast.is_some()
         || !st.modal_cmds.is_empty()
     {
         LAST_STEP_MS.store(0, Ordering::Relaxed);
@@ -1912,7 +1943,7 @@ fn enforce_keep_locked(now_ms: u64) {
 /// deferred to the immediately following `hook_scr_update_all` tick (`tid == 0`).
 fn pump_one_locked(now_ms: u64, allow_entity_cmds: bool) {
     // 1) Drain immediate entity freeze / collision / teleport, prop visibility, toast, and native modal commands.
-    let (cmds, prop_cmds, toasts, modal_cmds) = {
+    let (cmds, prop_cmds, toasts, transient_toast, modal_cmds) = {
         let Ok(mut st) = STATE.lock() else { return };
         let cmds: Vec<EntityCmd> = if allow_entity_cmds {
             let pending_cmds: Vec<EntityCmd> = st.entity_cmds.drain(..).collect();
@@ -1937,8 +1968,19 @@ fn pump_one_locked(now_ms: u64, allow_entity_cmds: bool) {
         };
         let prop_cmds: Vec<PropCmd> = if allow_entity_cmds { st.prop_cmds.drain(..).collect() } else { Vec::new() };
         let toasts: Vec<ToastMsg> = st.toasts.drain(..).collect();
+        let transient_toast: Option<ToastMsg> = if st.pending_transient_toast.is_some()
+            && transient_toast_ready(now_ms, st.transient_pending_since_ms, st.transient_not_before_ms)
+        {
+            let msg = st.pending_transient_toast.take();
+            if let Some(ref m) = msg {
+                st.transient_not_before_ms = transient_toast_block_until(now_ms, m.duration);
+            }
+            msg
+        } else {
+            None
+        };
         let modal_cmds: Vec<ModalCmd> = st.modal_cmds.drain(..).collect();
-        (cmds, prop_cmds, toasts, modal_cmds)
+        (cmds, prop_cmds, toasts, transient_toast, modal_cmds)
     };
     // Run prop hide/restore commands BEFORE entity teleports so `HideNearby` scans while Mandy is
     // still standing right next to her wooden cigar box on the counter.
@@ -2124,6 +2166,12 @@ fn pump_one_locked(now_ms: u64, allow_entity_cmds: bool) {
             tracing::debug!("intimacy: feed toast skipped (feed system not initialized yet)");
         }
     }
+    if let Some(msg) = transient_toast {
+        let ok = unsafe { post_feed_toast_locked(&msg.title, &msg.body, msg.duration) };
+        if !ok {
+            tracing::debug!("intimacy: transient feed toast skipped (feed system not initialized yet)");
+        }
+    }
     for mc in modal_cmds {
         match mc {
             ModalCmd::Open { title, body, accept, option, back } => {
@@ -2204,6 +2252,7 @@ fn pump_one_locked(now_ms: u64, allow_entity_cmds: bool) {
             || !st.prop_cmds.is_empty()
             || !st.hidden_objects.is_empty()
             || !st.toasts.is_empty()
+            || st.pending_transient_toast.is_some()
             || !st.modal_cmds.is_empty()
     };
     HAS_WORK.store(still_busy, Ordering::Release);
@@ -2798,5 +2847,24 @@ mod tests {
             assert!(!piece_should_strip_for(p, StripLevel::StageLingerie, true));
             assert!(piece_should_strip_for(p, StripLevel::Full, true));
         }
+    }
+
+    #[test]
+    fn transient_toast_debounces_and_blocks_overlap() {
+        assert!(!transient_toast_ready(1_000, 1_000, 0));
+        assert!(transient_toast_ready(1_000 + TRANSIENT_TOAST_QUIET_MS, 1_000, 0));
+        assert!(!transient_toast_ready(
+            1_000 + TRANSIENT_TOAST_QUIET_MS,
+            1_000,
+            1_000 + TRANSIENT_TOAST_QUIET_MS + 1
+        ));
+        assert_eq!(
+            transient_toast_block_until(1_000, 2.0),
+            1_000 + 2_000 + TRANSIENT_TOAST_GAP_MS
+        );
+        assert_eq!(
+            transient_toast_block_until(1_000, 0.1),
+            1_000 + 1_500 + TRANSIENT_TOAST_GAP_MS
+        );
     }
 }

@@ -129,7 +129,7 @@ static NUDGE_MODE: AtomicU8 = AtomicU8::new(2);
 
 fn scene_toast(title: &str, body: &str, duration_secs: f32) {
     if SCENE_TOASTS.load(Ordering::Relaxed) {
-        undress::request_toast(title, body, duration_secs);
+        undress::request_transient_toast(title, body, duration_secs);
     }
 }
 
@@ -1588,9 +1588,9 @@ fn tick_frame() {
             let mv_mod = binds.move_mod_mask();
             if pad_act_ex(keybinds::PadAction::ResetPos, freeroam_mods) {
                 if escort::nudge_active_pole_dance(Vec3::ZERO, 0.0, true) {
-                    undress::request_toast("POSITION", "Pole dance position reset", 2.0);
+                    undress::request_transient_toast("POSITION", "Pole dance position reset", 2.0);
                 } else if strip_club::nudge_active_lap_dance(Vec3::ZERO, 0.0, true) {
-                    undress::request_toast("POSITION", "Lap dance position reset", 2.0);
+                    undress::request_transient_toast("POSITION", "Lap dance position reset", 2.0);
                 }
             } else if pad.connected() && mv_mod != 0 && pad.held(mv_mod) {
                 let (lx, ly) = pad.left_stick();
