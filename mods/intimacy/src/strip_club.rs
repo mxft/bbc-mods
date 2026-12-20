@@ -536,6 +536,50 @@ unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
         *texts = visible_prompts.join(" | ");
     }
     patron_monitor_tips(now_ms);
+    // Resolve the scene seat target once on the script thread (furniture scans must not run on
+    // the render/frame thread: they can block on the native lock and TDR the GPU).
+    let need_target = PATRON_STATE
+        .lock()
+        .map(|ps| {
+            ps.encore_window_open
+                && ps.launch_target.is_none()
+                && !ps.pending_purchase
+                && !ps.pending_launch
+                && !ps.scene_active
+        })
+        .unwrap_or(false);
+    if need_target {
+        if let Some(player) = local_player_ped() {
+            if let Some(ppos) = entity_world_pos(player) {
+                let resolved = patron_select_launch_target(ppos, player);
+                if let Ok(mut ps) = PATRON_STATE.lock() {
+                    if ps.encore_window_open
+                        && !ps.pending_purchase
+                        && !ps.pending_launch
+                        && !ps.scene_active
+                    {
+                        ps.launch_target = resolved;
+                        if let Some(lt) = resolved {
+                            tracing::info!(
+                                "intimacy[club-patron]: resolved Happy Ending seat target '{}' anchor=({:.2},{:.2},{:.2})",
+                                lt.label,
+                                lt.target.anchor_pos.x,
+                                lt.target.anchor_pos.y,
+                                lt.target.anchor_pos.z
+                            );
+                        } else {
+                            tracing::warn!(
+                                "intimacy[club-patron]: no seat target resolved for player=({:.2},{:.2},{:.2})",
+                                ppos.x,
+                                ppos.y,
+                                ppos.z
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     let (want_prompt, pending_purchase, offer_free, offer_label, tip_count) = {
         let Ok(ps) = PATRON_STATE.lock() else { return };
         (
@@ -835,29 +879,16 @@ fn tick_jason_patron_frame(
                     }
                     let offer_free_now = ps.tip_count >= PATRON_TIPS_FOR_OFFER;
                     if encore_visible {
-                        if ps.launch_target.is_none() {
-                            ps.launch_target = patron_select_launch_target(ppos, player);
-                        }
                         if !ps.encore_window_open {
                             ps.encore_window_open = true;
                             ps.offer_free = offer_free_now;
                             encore_toast = Some((ps.offer_free, ps.tip_count));
                             tracing::info!(
-                                "intimacy[club-patron]: native encore prompt visible club={:?} dancer={ped:#x} tips={}/{PATRON_TIPS_FOR_OFFER} offer={} seat='{}'",
+                                "intimacy[club-patron]: native encore prompt visible club={:?} dancer={ped:#x} tips={}/{PATRON_TIPS_FOR_OFFER} offer={}",
                                 club_name,
                                 ps.tip_count,
-                                if ps.offer_free { "FREE" } else { "PAID($250)" },
-                                ps.launch_target.map(|t| t.label).unwrap_or("none")
+                                if ps.offer_free { "FREE" } else { "PAID($250)" }
                             );
-                            if ps.launch_target.is_none() {
-                                tracing::warn!(
-                                    "intimacy[club-patron]: no seat target resolved for club={:?} player=({:.2},{:.2},{:.2})",
-                                    club_name,
-                                    ppos.x,
-                                    ppos.y,
-                                    ppos.z
-                                );
-                            }
                         } else {
                             ps.offer_free = offer_free_now;
                         }
