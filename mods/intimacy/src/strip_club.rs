@@ -232,39 +232,34 @@ const PATRON_TIPS_FOR_OFFER: u32 = 4;
 const PATRON_TIP_MAX_USD: i64 = 500;
 const PATRON_WALLET_POLL_MS: u64 = 120;
 const PATRON_SESSION_LOST_GRACE_MS: u64 = 1_500;
-const PATRON_MIN_DANCE_MS: u64 = 2_500;
-const PATRON_ENCORE_STILL_MS: u64 = 650;
-const PATRON_ENCORE_WINDOW_MAX_MS: u64 = 8_500;
-const PATRON_MOTION_ON_MPS: f32 = 0.12;
-const PATRON_MOTION_EMA_ON_MPS: f32 = 0.08;
-const PATRON_STILL_MPS: f32 = 0.08;
-const PATRON_STILL_EMA_MPS: f32 = 0.05;
 const PATRON_BOOTH_ZONE_RADIUS_M: f32 = 3.40;
 const PATRON_DANCER_RANGE_M: f32 = 2.80;
 const PATRON_DANCER_CLOSE_RANGE_M: f32 = 1.90;
 const PATRON_DANCER_MAX_DZ_M: f32 = 1.70;
 const PATRON_SCAN_INTERVAL_MS: u64 = 150;
 const PATRON_POST_SCENE_COOLDOWN_MS: u64 = 20_000;
+const PATRON_ENCORE_PROMPT_KEYWORDS: &[&str] = &["encore"];
+
+#[derive(Clone, Copy)]
+struct PatronLaunchTarget {
+    target: furniture::FurnitureTarget,
+    label: &'static str,
+}
 
 struct ClubPatronState {
     dancer_ped: usize,
-    booth_idx: usize,
-    hold_since_ms: u64,
+    launch_target: Option<PatronLaunchTarget>,
     session_active: bool,
     tip_count: u32,
     last_wallet_cash: Option<i64>,
     last_wallet_check_ms: u64,
     last_candidate_seen_ms: u64,
     dance_started_ms: u64,
-    dance_seen_motion: bool,
-    dance_motion_ema: f32,
-    last_dancer_pose: Option<Vec3>,
-    last_dancer_pose_ms: u64,
-    still_since_ms: u64,
     encore_window_open: bool,
-    encore_window_started_ms: u64,
     offer_free: bool,
-    last_motion_log_ms: u64,
+    last_status_log_ms: u64,
+    last_visible_prompts: String,
+    last_prompt_log_ms: u64,
     prompt_wanted: bool,
     pending_purchase: bool,
     pending_launch: bool,
@@ -273,7 +268,7 @@ struct ClubPatronState {
     last_scan_ms: u64,
     last_diag_ped: usize,
     last_diag_cz: u32,
-    last_diag_booth: i32,
+    last_diag_club: &'static str,
     last_diag_ms: u64,
 }
 
@@ -281,23 +276,18 @@ impl ClubPatronState {
     const fn new() -> Self {
         Self {
             dancer_ped: 0,
-            booth_idx: 0,
-            hold_since_ms: 0,
+            launch_target: None,
             session_active: false,
             tip_count: 0,
             last_wallet_cash: None,
             last_wallet_check_ms: 0,
             last_candidate_seen_ms: 0,
             dance_started_ms: 0,
-            dance_seen_motion: false,
-            dance_motion_ema: 0.0,
-            last_dancer_pose: None,
-            last_dancer_pose_ms: 0,
-            still_since_ms: 0,
             encore_window_open: false,
-            encore_window_started_ms: 0,
             offer_free: false,
-            last_motion_log_ms: 0,
+            last_status_log_ms: 0,
+            last_visible_prompts: String::new(),
+            last_prompt_log_ms: 0,
             prompt_wanted: false,
             pending_purchase: false,
             pending_launch: false,
@@ -306,7 +296,7 @@ impl ClubPatronState {
             last_scan_ms: 0,
             last_diag_ped: 0,
             last_diag_cz: 0,
-            last_diag_booth: -1,
+            last_diag_club: "",
             last_diag_ms: 0,
         }
     }
@@ -317,6 +307,8 @@ static PATRON_ENABLED: AtomicBool = AtomicBool::new(true);
 static PATRON_PROMPT_OWNED: AtomicBool = AtomicBool::new(false);
 static PATRON_PROMPT_SHOWN: AtomicBool = AtomicBool::new(false);
 static PATRON_WORK: AtomicBool = AtomicBool::new(false);
+static PATRON_ENCORE_PROMPT_VISIBLE: AtomicBool = AtomicBool::new(false);
+static PATRON_VISIBLE_PROMPT_TEXTS: Mutex<String> = Mutex::new(String::new());
 
 pub fn patron_enabled() -> bool {
     PATRON_ENABLED.load(Ordering::Relaxed)
@@ -342,6 +334,55 @@ fn patron_player_in_booth(spec: &ClubVipBoothSpec, ppos: Vec3) -> bool {
     let center = patron_booth_center(spec);
     let dz = ppos.z - center.z;
     ppos.dist_2d(center) <= PATRON_BOOTH_ZONE_RADIUS_M && (-1.15..=1.85).contains(&dz)
+}
+
+fn patron_is_encore_prompt_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    PATRON_ENCORE_PROMPT_KEYWORDS.iter().any(|k| lower.contains(*k))
+}
+
+/// Picks the seat/target for the VISF Happy Ending scene: verified Jack of Hearts booths when
+/// applicable, otherwise the closest club VIP seat around the player, with a floor fallback.
+fn patron_select_launch_target(ppos: Vec3, player: usize) -> Option<PatronLaunchTarget> {
+    if let Some(venue_idx) = detect_current_club_venue(ppos) {
+        let venue = &CLUB_VENUES[venue_idx];
+        let mut best_booth: Option<(usize, f32)> = None;
+        for (idx, spec) in venue.vip_booths.iter().enumerate() {
+            if patron_player_in_booth(spec, ppos) {
+                let d = ppos.dist_2d(patron_booth_center(spec));
+                if best_booth.is_none_or(|(_, bd)| d < bd) {
+                    best_booth = Some((idx, d));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_booth {
+            let spec = &venue.vip_booths[idx];
+            let target = furniture::build_verified_club_booth_target(
+                spec.seat_pos,
+                spec.floor_z,
+                spec.surface_z,
+                spec.heading_rad,
+                ppos,
+            );
+            return Some(PatronLaunchTarget { target, label: spec.label });
+        }
+    }
+    if let Some(seat) = furniture::scan_club_vip_seats(ppos, 9.0, ppos.z)
+        .into_iter()
+        .min_by(|a, b| a.dist_to_player.total_cmp(&b.dist_to_player))
+    {
+        return Some(PatronLaunchTarget { target: seat, label: "Scanned Club Seat" });
+    }
+    let floor_z = ppos.z - PED_STANDING_HALF_HEIGHT;
+    let seat_pos = Vec3::new(ppos.x, ppos.y, floor_z + 0.46);
+    let target = furniture::build_verified_club_booth_target(
+        seat_pos,
+        floor_z,
+        floor_z + 0.46,
+        entity_yaw(player),
+        ppos,
+    );
+    Some(PatronLaunchTarget { target, label: "Club Floor Fallback" })
 }
 
 fn patron_dancer_score(distance_m: f32, cz_hash: Option<u32>) -> Option<f32> {
@@ -374,22 +415,15 @@ fn patron_reset_session(ps: &mut ClubPatronState) {
     ps.session_active = false;
     ps.tip_count = 0;
     ps.dancer_ped = 0;
-    ps.booth_idx = 0;
-    ps.hold_since_ms = 0;
     ps.last_candidate_seen_ms = 0;
     ps.last_wallet_cash = None;
     ps.last_wallet_check_ms = 0;
     ps.dance_started_ms = 0;
-    ps.dance_seen_motion = false;
-    ps.dance_motion_ema = 0.0;
-    ps.last_dancer_pose = None;
-    ps.last_dancer_pose_ms = 0;
-    ps.still_since_ms = 0;
     ps.encore_window_open = false;
-    ps.encore_window_started_ms = 0;
     ps.offer_free = false;
-    ps.last_motion_log_ms = 0;
+    ps.last_status_log_ms = 0;
     ps.prompt_wanted = false;
+    ps.launch_target = None;
 }
 
 fn patron_clear_prompt(_reason: &str) {
@@ -413,7 +447,14 @@ fn patron_sync_work_flag() {
         .map(|ps| ps.session_active || ps.prompt_wanted || ps.pending_purchase || ps.pending_launch)
         .unwrap_or(false);
     let shown = PATRON_PROMPT_SHOWN.load(Ordering::Acquire) || PATRON_PROMPT_OWNED.load(Ordering::Acquire);
-    PATRON_WORK.store(busy_state || shown, Ordering::Release);
+    let work = busy_state || shown;
+    if !work {
+        PATRON_ENCORE_PROMPT_VISIBLE.store(false, Ordering::Release);
+        if let Ok(mut texts) = PATRON_VISIBLE_PROMPT_TEXTS.lock() {
+            texts.clear();
+        }
+    }
+    PATRON_WORK.store(work, Ordering::Release);
 }
 
 fn patron_on_scene_stopped(user_exit: bool) {
@@ -486,6 +527,14 @@ fn patron_monitor_tips(now_ms: u64) {
 
 /// Runs on the script thread under RVA_NATIVES_LOCK: syncs the patron prompt and handles cash payment.
 unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
+    let visible_prompts = crate::prompt::visible_prompt_texts();
+    PATRON_ENCORE_PROMPT_VISIBLE.store(
+        visible_prompts.iter().any(|t| patron_is_encore_prompt_text(t)),
+        Ordering::Release,
+    );
+    if let Ok(mut texts) = PATRON_VISIBLE_PROMPT_TEXTS.lock() {
+        *texts = visible_prompts.join(" | ");
+    }
     patron_monitor_tips(now_ms);
     let (want_prompt, pending_purchase, offer_free, offer_label, tip_count) = {
         let Ok(ps) = PATRON_STATE.lock() else { return };
@@ -522,23 +571,25 @@ unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
         return;
     }
 
-    let (dancer_ped, booth_idx) = {
+    let (dancer_ped, launch_target) = {
         let Ok(mut ps) = PATRON_STATE.lock() else { return };
         if !ps.pending_purchase {
             return;
         }
         ps.pending_purchase = false;
-        (ps.dancer_ped, ps.booth_idx)
+        (ps.dancer_ped, ps.launch_target)
     };
-    let venue = &CLUB_VENUES[0];
     if dancer_ped == 0
         || !is_ped_live(dancer_ped)
         || is_ped_dead_or_dying(dancer_ped)
-        || booth_idx >= venue.vip_booths.len()
+        || launch_target.is_none()
     {
         tracing::warn!(
-            "intimacy[club-patron]: happy ending purchase cancelled - dancer/booth no longer valid (dancer={dancer_ped:#x}, booth={booth_idx})"
+            "intimacy[club-patron]: happy ending purchase cancelled - dancer/seat no longer valid (dancer={dancer_ped:#x})"
         );
+        if let Ok(mut ps) = PATRON_STATE.lock() {
+            ps.launch_target = None;
+        }
         patron_sync_work_flag();
         return;
     }
@@ -546,16 +597,19 @@ unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
         if let Ok(mut ps) = PATRON_STATE.lock() {
             ps.prompt_wanted = false;
             patron_reset_session(&mut ps);
+            ps.dancer_ped = dancer_ped;
+            ps.launch_target = launch_target;
             ps.pending_launch = true;
             ps.cooldown_until_ms = now_ms.saturating_add(PATRON_POST_SCENE_COOLDOWN_MS);
         }
         tracing::info!(
-            "intimacy[club-patron]: free VIP Happy Ending claimed (tips >= {PATRON_TIPS_FOR_OFFER}) -> queued VISF booth scene (dancer={dancer_ped:#x}, booth={booth_idx})"
+            "intimacy[club-patron]: free VIP Happy Ending claimed (tips >= {PATRON_TIPS_FOR_OFFER}) -> queued VISF scene (dancer={dancer_ped:#x}, seat='{}')",
+            launch_target.map(|t| t.label).unwrap_or("")
         );
         patron_sync_work_flag();
         return;
     }
-    let price = patron_offer_price_usd(tip_count, venue);
+    let price = patron_offer_price_usd(tip_count, &CLUB_VENUES[0]);
     let wallet = unsafe { snapshot_player_cash_locked() };
     let enough = wallet.is_some_and(|s| s.sp_96f2 >= price as i64);
     if !enough {
@@ -581,11 +635,14 @@ unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
         if let Ok(mut ps) = PATRON_STATE.lock() {
             ps.prompt_wanted = false;
             patron_reset_session(&mut ps);
+            ps.dancer_ped = dancer_ped;
+            ps.launch_target = launch_target;
             ps.pending_launch = true;
             ps.cooldown_until_ms = now_ms.saturating_add(PATRON_POST_SCENE_COOLDOWN_MS);
         }
         tracing::info!(
-            "intimacy[club-patron]: paid ${paid} for VIP Happy Ending -> queued VISF booth scene (dancer={dancer_ped:#x}, booth={booth_idx})"
+            "intimacy[club-patron]: paid ${paid} for VIP Happy Ending -> queued VISF scene (dancer={dancer_ped:#x}, seat='{}')",
+            launch_target.map(|t| t.label).unwrap_or("")
         );
     } else {
         tracing::warn!("intimacy[club-patron]: remove_player_cash_locked(${price}) failed");
@@ -605,60 +662,62 @@ fn tick_jason_patron_frame(
     game_paused: bool,
     now: u64,
 ) {
-    // Launch a paid happy-ending scene once the script-thread pump has deducted the cash.
+    // Launch a queued happy-ending scene once the script-thread pump has validated/deducted payment.
     let launch = {
         let Ok(mut ps) = PATRON_STATE.lock() else { return };
         if ps.pending_launch {
             ps.pending_launch = false;
-            Some((ps.dancer_ped, ps.booth_idx))
+            Some((ps.dancer_ped, ps.launch_target))
         } else {
             None
         }
     };
-    if let Some((dancer_ped, booth_idx)) = launch {
-        let venue = &CLUB_VENUES[0];
-        if dancer_ped != 0
+    if let Some((dancer_ped, launch_target)) = launch {
+        let dancer_live = dancer_ped != 0
             && is_ped_live(dancer_ped)
-            && !is_ped_dead_or_dying(dancer_ped)
-            && booth_idx < venue.vip_booths.len()
-        {
-            let spec = &venue.vip_booths[booth_idx];
-            let target = furniture::build_verified_club_booth_target(
-                spec.seat_pos,
-                spec.floor_z,
-                spec.surface_z,
-                spec.heading_rad,
-                ppos,
-            );
-            undress::set_protected_escort_entities(dancer_ped, 0);
-            let profile = undress::detect_female_profile_for_ped(dancer_ped);
-            undress::register_ped_nude_profile(dancer_ped, profile);
-            if crate::start_escort_scene(dancer_ped, 0, true, Some(target)) {
-                if let Ok(mut ps) = PATRON_STATE.lock() {
-                    ps.scene_active = true;
-                    ps.dancer_ped = dancer_ped;
-                    ps.booth_idx = booth_idx;
-                    ps.prompt_wanted = false;
+            && !is_ped_dead_or_dying(dancer_ped);
+        match (dancer_live, launch_target) {
+            (true, Some(lt)) => {
+                undress::set_protected_escort_entities(dancer_ped, 0);
+                let profile = undress::detect_female_profile_for_ped(dancer_ped);
+                undress::register_ped_nude_profile(dancer_ped, profile);
+                if crate::start_escort_scene(dancer_ped, 0, true, Some(lt.target)) {
+                    if let Ok(mut ps) = PATRON_STATE.lock() {
+                        ps.scene_active = true;
+                        ps.dancer_ped = dancer_ped;
+                        ps.launch_target = None;
+                        ps.prompt_wanted = false;
+                    }
+                    tracing::info!(
+                        "intimacy[club-patron]: launched VISF Happy Ending on {} (player=Jason, dancer={dancer_ped:#x}, anchor=({:.2},{:.2},{:.2}), ppos=({:.2},{:.2},{:.2}))",
+                        lt.label,
+                        lt.target.anchor_pos.x,
+                        lt.target.anchor_pos.y,
+                        lt.target.anchor_pos.z,
+                        ppos.x,
+                        ppos.y,
+                        ppos.z
+                    );
+                } else {
+                    undress::clear_protected_escort_entities();
+                    if let Ok(mut ps) = PATRON_STATE.lock() {
+                        ps.launch_target = None;
+                    }
+                    tracing::warn!(
+                        "intimacy[club-patron]: start_escort_scene failed for dancer={dancer_ped:#x} on {}",
+                        lt.label
+                    );
+                    undress::request_toast("VIP HAPPY ENDING", "Could not start scene - try again.", 3.0);
                 }
-                tracing::info!(
-                    "intimacy[club-patron]: launched VISF Happy Ending on {} (player=Jason, dancer={dancer_ped:#x}, ppos=({:.2},{:.2},{:.2}))",
-                    spec.label,
-                    ppos.x,
-                    ppos.y,
-                    ppos.z
-                );
-            } else {
-                undress::clear_protected_escort_entities();
-                tracing::warn!(
-                    "intimacy[club-patron]: start_escort_scene failed for dancer={dancer_ped:#x} on {}",
-                    spec.label
-                );
-                undress::request_toast("VIP HAPPY ENDING", "Could not start scene - try again.", 3.0);
             }
-        } else {
-            tracing::warn!(
-                "intimacy[club-patron]: launch cancelled - dancer={dancer_ped:#x} or booth={booth_idx} invalid"
-            );
+            _ => {
+                if let Ok(mut ps) = PATRON_STATE.lock() {
+                    ps.launch_target = None;
+                }
+                tracing::warn!(
+                    "intimacy[club-patron]: launch cancelled - dancer={dancer_ped:#x} or seat target invalid"
+                );
+            }
         }
         patron_sync_work_flag();
         return;
@@ -690,176 +749,143 @@ fn tick_jason_patron_frame(
         return;
     }
 
-    let venue = &CLUB_VENUES[0];
     let scan_due = PATRON_STATE
         .lock()
         .map(|ps| now.saturating_sub(ps.last_scan_ms) >= PATRON_SCAN_INTERVAL_MS)
         .unwrap_or(false);
     let mut encore_toast: Option<(bool, u32)> = None;
     if scan_due {
+        let encore_visible = PATRON_ENCORE_PROMPT_VISIBLE.load(Ordering::Acquire);
+        let prompts_joined = PATRON_VISIBLE_PROMPT_TEXTS
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        let club_name = crate::flirt::detect_club_context(ppos);
         if let Ok(mut ps) = PATRON_STATE.lock() {
             ps.last_scan_ms = now;
+            if (club_name.is_some() || encore_visible)
+                && prompts_joined != ps.last_visible_prompts
+                && now.saturating_sub(ps.last_prompt_log_ms) >= 500
+            {
+                ps.last_visible_prompts = prompts_joined.clone();
+                ps.last_prompt_log_ms = now;
+                tracing::info!(
+                    "intimacy[club-patron]: visible prompts club={:?} encore={} [{}]",
+                    club_name,
+                    encore_visible,
+                    prompts_joined
+                );
+            }
             if now < ps.cooldown_until_ms {
-                if ps.session_active || ps.prompt_wanted || ps.dancer_ped != 0 {
+                if ps.session_active
+                    || ps.prompt_wanted
+                    || ps.dancer_ped != 0
+                    || ps.launch_target.is_some()
+                {
                     patron_reset_session(&mut ps);
                 }
-            } else if detect_current_club_venue(ppos).is_some() {
-                let mut booth_found: Option<usize> = None;
-                let mut best_booth_dist = f32::MAX;
-                for (idx, spec) in venue.vip_booths.iter().enumerate() {
-                    if patron_player_in_booth(spec, ppos) {
-                        let d = ppos.dist_2d(patron_booth_center(spec));
-                        if d < best_booth_dist {
-                            best_booth_dist = d;
-                            booth_found = Some(idx);
-                        }
-                    }
-                }
+            } else if club_name.is_some() || encore_visible {
                 let mut best_dancer: Option<(usize, u32, f32, Option<u32>, f32)> = None;
                 let mut closest_diag: Option<(usize, u32, f32, f32, u32)> = None;
-                if booth_found.is_some() {
-                    for_each_live_ped(player, |ped, pos, _| {
-                        if is_ped_dead_or_dying(ped) || ped_current_vehicle(ped).is_some() {
-                            return;
+                for_each_live_ped(player, |ped, pos, _| {
+                    if is_ped_dead_or_dying(ped) || ped_current_vehicle(ped).is_some() {
+                        return;
+                    }
+                    if !is_ped_female_human(ped) || is_lucia_ped(ped) || is_mandy_ped(ped) {
+                        return;
+                    }
+                    let dz = (pos.z - ppos.z).abs();
+                    if dz > PATRON_DANCER_MAX_DZ_M {
+                        return;
+                    }
+                    let d = ppos.dist_2d(pos);
+                    if d > PATRON_DANCER_RANGE_M + 0.8 {
+                        return;
+                    }
+                    let cz = ped_cz_staff_roster_hash_native(ped);
+                    let cz_val = cz.unwrap_or(0);
+                    if closest_diag.is_none_or(|(_, _, cd, _, _)| d < cd) {
+                        closest_diag = Some((ped, entity_handle(ped).unwrap_or(0), d, dz, cz_val));
+                    }
+                    if let Some(score) = patron_dancer_score(d, cz) {
+                        if best_dancer.is_none_or(|(_, _, bd, _, _)| d < bd) {
+                            best_dancer = Some((ped, entity_handle(ped).unwrap_or(0), d, cz, score));
                         }
-                        if !is_ped_female_human(ped) || is_lucia_ped(ped) || is_mandy_ped(ped) {
-                            return;
-                        }
-                        let dz = (pos.z - ppos.z).abs();
-                        if dz > PATRON_DANCER_MAX_DZ_M {
-                            return;
-                        }
-                        let d = ppos.dist_2d(pos);
-                        if d > PATRON_DANCER_RANGE_M + 0.8 {
-                            return;
-                        }
-                        let cz = ped_cz_staff_roster_hash_native(ped);
-                        let cz_val = cz.unwrap_or(0);
-                        if closest_diag.is_none_or(|(_, _, cd, _, _)| d < cd) {
-                            closest_diag = Some((ped, entity_handle(ped).unwrap_or(0), d, dz, cz_val));
-                        }
-                        if let Some(score) = patron_dancer_score(d, cz) {
-                            let f = d;
-                            if best_dancer.is_none_or(|(_, _, bd, _, _)| f < bd) {
-                                best_dancer = Some((ped, entity_handle(ped).unwrap_or(0), d, cz, score));
-                            }
-                        }
-                    });
-                }
+                    }
+                });
                 if let Some((ped, _handle, d, cz, _score)) = best_dancer {
-                    let booth_idx = booth_found.unwrap_or(0);
-                    let is_new_session =
-                        !ps.session_active || ps.dancer_ped != ped || ps.booth_idx != booth_idx;
+                    let is_new_session = !ps.session_active || ps.dancer_ped != ped;
                     if is_new_session {
+                        let old_tips = ps.tip_count;
                         patron_reset_session(&mut ps);
                         ps.session_active = true;
                         ps.dancer_ped = ped;
-                        ps.booth_idx = booth_idx;
-                        ps.hold_since_ms = now;
                         ps.last_candidate_seen_ms = now;
                         ps.dance_started_ms = now;
-                        ps.last_motion_log_ms = now;
                         ps.last_wallet_cash = None;
                         ps.last_wallet_check_ms = 0;
                         ps.tip_count = 0;
                         tracing::info!(
-                            "intimacy[club-patron]: private dance session started dancer={ped:#x} dist={d:.2}m cz={:#x} booth='{}' (tips 0/{PATRON_TIPS_FOR_OFFER})",
-                            cz.unwrap_or(0),
-                            venue.vip_booths[booth_idx].label
+                            "intimacy[club-patron]: private dance session started club={:?} dancer={ped:#x} dist={d:.2}m cz={:#x} (tips 0/{PATRON_TIPS_FOR_OFFER}, prev_tips={old_tips})",
+                            club_name,
+                            cz.unwrap_or(0)
                         );
                     } else {
                         ps.last_candidate_seen_ms = now;
                     }
-
-                    // Track dancer pelvis/spine motion to detect the end-of-dance encore window.
-                    let pose = entity_bone_world_pos(ped, joaat32("SKEL_Pelvis"))
-                        .or_else(|| entity_bone_world_pos(ped, joaat32("SKEL_Spine2")))
-                        .or_else(|| entity_world_pos(ped));
-                    if let Some(pose) = pose {
-                        if !is_new_session && ps.last_dancer_pose_ms != 0 {
-                            let dt = (now.saturating_sub(ps.last_dancer_pose_ms) as f32 / 1000.0).max(0.01);
-                            if let Some(prev) = ps.last_dancer_pose {
-                                let speed = pose.dist(prev) / dt;
-                                ps.dance_motion_ema = ps.dance_motion_ema * 0.60 + speed * 0.40;
-                                if speed > PATRON_MOTION_ON_MPS || ps.dance_motion_ema > PATRON_MOTION_EMA_ON_MPS {
-                                    ps.dance_seen_motion = true;
-                                    ps.still_since_ms = 0;
-                                    if ps.encore_window_open {
-                                        ps.encore_window_open = false;
-                                        ps.encore_window_started_ms = 0;
-                                        ps.prompt_wanted = false;
-                                        tracing::info!(
-                                            "intimacy[club-patron]: dancing resumed (speed={speed:.2}m/s) -> encore window closed"
-                                        );
-                                    }
-                                } else if speed < PATRON_STILL_MPS
-                                    && ps.dance_motion_ema < PATRON_STILL_EMA_MPS
-                                {
-                                    if ps.still_since_ms == 0 {
-                                        ps.still_since_ms = now;
-                                    }
-                                } else {
-                                    ps.still_since_ms = 0;
-                                }
-                            }
+                    let offer_free_now = ps.tip_count >= PATRON_TIPS_FOR_OFFER;
+                    if encore_visible {
+                        if ps.launch_target.is_none() {
+                            ps.launch_target = patron_select_launch_target(ppos, player);
                         }
-                        ps.last_dancer_pose = Some(pose);
-                        ps.last_dancer_pose_ms = now;
-                    } else {
-                        ps.last_dancer_pose = None;
-                        ps.last_dancer_pose_ms = 0;
-                    }
-
-                    let session_ms = now.saturating_sub(ps.dance_started_ms);
-                    if !ps.encore_window_open
-                        && ps.dance_seen_motion
-                        && session_ms >= PATRON_MIN_DANCE_MS
-                        && ps.still_since_ms != 0
-                        && now.saturating_sub(ps.still_since_ms) >= PATRON_ENCORE_STILL_MS
-                    {
-                        ps.encore_window_open = true;
-                        ps.encore_window_started_ms = now;
-                        ps.offer_free = ps.tip_count >= PATRON_TIPS_FOR_OFFER;
-                        ps.prompt_wanted = true;
-                        encore_toast = Some((ps.offer_free, ps.tip_count));
-                        tracing::info!(
-                            "intimacy[club-patron]: encore window opened dancer={ped:#x} dance_ms={session_ms} motion={:.3} tips={}/{PATRON_TIPS_FOR_OFFER} offer={} ",
-                            ps.dance_motion_ema,
-                            ps.tip_count,
-                            if ps.offer_free { "FREE" } else { "PAID($250)" }
-                        );
-                    }
-                    if ps.encore_window_open {
-                        if now.saturating_sub(ps.encore_window_started_ms) >= PATRON_ENCORE_WINDOW_MAX_MS {
-                            ps.encore_window_open = false;
-                            ps.prompt_wanted = false;
-                            ps.dance_seen_motion = false;
-                            ps.still_since_ms = 0;
+                        if !ps.encore_window_open {
+                            ps.encore_window_open = true;
+                            ps.offer_free = offer_free_now;
+                            encore_toast = Some((ps.offer_free, ps.tip_count));
                             tracing::info!(
-                                "intimacy[club-patron]: encore offer window expired after {}ms",
-                                PATRON_ENCORE_WINDOW_MAX_MS
+                                "intimacy[club-patron]: native encore prompt visible club={:?} dancer={ped:#x} tips={}/{PATRON_TIPS_FOR_OFFER} offer={} seat='{}'",
+                                club_name,
+                                ps.tip_count,
+                                if ps.offer_free { "FREE" } else { "PAID($250)" },
+                                ps.launch_target.map(|t| t.label).unwrap_or("none")
                             );
+                            if ps.launch_target.is_none() {
+                                tracing::warn!(
+                                    "intimacy[club-patron]: no seat target resolved for club={:?} player=({:.2},{:.2},{:.2})",
+                                    club_name,
+                                    ppos.x,
+                                    ppos.y,
+                                    ppos.z
+                                );
+                            }
                         } else {
-                            ps.prompt_wanted = true;
+                            ps.offer_free = offer_free_now;
                         }
+                        ps.prompt_wanted = !ps.pending_purchase && !ps.pending_launch;
+                    } else if ps.encore_window_open {
+                        ps.encore_window_open = false;
+                        if !ps.pending_purchase && !ps.pending_launch {
+                            ps.prompt_wanted = false;
+                        }
+                        tracing::info!(
+                            "intimacy[club-patron]: native encore prompt closed -> hiding Happy Ending offer"
+                        );
                     } else if !ps.pending_purchase && !ps.pending_launch {
                         ps.prompt_wanted = false;
                     }
-                    if now.saturating_sub(ps.last_motion_log_ms) >= 5_000 {
-                        ps.last_motion_log_ms = now;
+                    if now.saturating_sub(ps.last_status_log_ms) >= 5_000 {
+                        ps.last_status_log_ms = now;
                         tracing::info!(
-                            "intimacy[club-patron]: session dancer={ped:#x} tips={}/{} motion_ema={:.3} edge_motion={} still_ms={} window_open={}",
+                            "intimacy[club-patron]: session club={:?} dancer={ped:#x} tips={}/{} encore_visible={} window_open={}",
+                            club_name,
                             ps.tip_count,
                             PATRON_TIPS_FOR_OFFER,
-                            ps.dance_motion_ema,
-                            ps.dance_seen_motion,
-                            if ps.still_since_ms != 0 { now.saturating_sub(ps.still_since_ms) } else { 0 },
+                            encore_visible,
                             ps.encore_window_open
                         );
                     }
                 } else {
                     if ps.session_active
-                        && booth_found.is_some()
                         && now.saturating_sub(ps.last_candidate_seen_ms) <= PATRON_SESSION_LOST_GRACE_MS
                     {
                         // Keep the tip count through brief detection flickers while she is still near.
@@ -873,44 +899,31 @@ fn tick_jason_patron_frame(
                         }
                     }
                     if let Some((ped, handle, d, dz, cz_val)) = closest_diag {
-                        let booth_id = booth_found.map(|i| i as i32).unwrap_or(-1);
+                        let club_id = club_name.unwrap_or("");
                         let changed = ps.last_diag_ped != ped
                             || ps.last_diag_cz != cz_val
-                            || ps.last_diag_booth != booth_id
+                            || ps.last_diag_club != club_id
                             || now.saturating_sub(ps.last_diag_ms) >= 5_000;
                         if changed {
                             ps.last_diag_ped = ped;
                             ps.last_diag_cz = cz_val;
-                            ps.last_diag_booth = booth_id;
+                            ps.last_diag_club = club_id;
                             ps.last_diag_ms = now;
                             tracing::info!(
-                                "intimacy[club-patron]: diag in booth={booth_id} player=({:.2},{:.2},{:.2}) closest_female ped={ped:#x} handle={handle:#x} dist={d:.2}m dz={dz:.2}m cz={cz_val:#x} accepted=false",
+                                "intimacy[club-patron]: diag club={:?} player=({:.2},{:.2},{:.2}) closest_female ped={ped:#x} handle={handle:#x} dist={d:.2}m dz={dz:.2}m cz={cz_val:#x} accepted=false",
+                                club_name,
                                 ppos.x,
                                 ppos.y,
                                 ppos.z
                             );
                         }
-                    } else if let Some(booth_idx) = booth_found {
-                        let booth_id = booth_idx as i32;
-                        let changed = ps.last_diag_ped != 0
-                            || ps.last_diag_booth != booth_id
-                            || now.saturating_sub(ps.last_diag_ms) >= 5_000;
-                        if changed {
-                            ps.last_diag_ped = 0;
-                            ps.last_diag_cz = 0;
-                            ps.last_diag_booth = booth_id;
-                            ps.last_diag_ms = now;
-                            tracing::info!(
-                                "intimacy[club-patron]: diag in booth={booth_id} player=({:.2},{:.2},{:.2}) no female within {:.1}m",
-                                ppos.x,
-                                ppos.y,
-                                ppos.z,
-                                PATRON_DANCER_RANGE_M + 0.8
-                            );
-                        }
                     }
                 }
-            } else if ps.session_active || ps.prompt_wanted || ps.dancer_ped != 0 {
+            } else if ps.session_active
+                || ps.prompt_wanted
+                || ps.dancer_ped != 0
+                || ps.launch_target.is_some()
+            {
                 patron_reset_session(&mut ps);
             }
         }
@@ -950,9 +963,9 @@ fn tick_jason_patron_frame(
                 ps.pending_purchase = true;
                 ps.prompt_wanted = false;
                 tracing::info!(
-                    "intimacy[club-patron]: player requested VIP Happy Ending (dancer={:#x}, booth={})",
+                    "intimacy[club-patron]: player requested VIP Happy Ending (dancer={:#x}, seat='{}')",
                     ps.dancer_ped,
-                    ps.booth_idx
+                    ps.launch_target.map(|t| t.label).unwrap_or("none")
                 );
             }
         }
@@ -4531,5 +4544,10 @@ mod tests {
         assert!(patron_dancer_score(1.5, None).is_some());
         assert!(patron_dancer_score(0.1, Some(1)).is_none());
         assert!(patron_dancer_score(3.5, Some(1)).is_none());
+        assert!(patron_is_encore_prompt_text("Encore"));
+        assert!(patron_is_encore_prompt_text("Private Dance Encore"));
+        assert!(patron_is_encore_prompt_text("[Y] ENCORE"));
+        assert!(!patron_is_encore_prompt_text("Accept FREE Happy Ending"));
+        assert!(!patron_is_encore_prompt_text("Flirt"));
     }
 }

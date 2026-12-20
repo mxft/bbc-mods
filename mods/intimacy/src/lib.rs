@@ -2093,8 +2093,8 @@ fn register_switches() {
     register(Switch {
         group: "Intimacy",
         key: "intimacy.club_happy_ending",
-        label: "Jack of Hearts VIP Happy Ending (Jason)",
-        help: "In a native Jack of Hearts VIP private dance, tip the dancer 4+ times for a FREE VISF Happy Ending when the dance ends, or pay $250 if fewer.",
+        label: "Strip Club VIP Happy Ending (Jason)",
+        help: "During any native strip-club VIP private dance, when the game's encore prompt appears: tip the dancer 4+ times for a FREE VISF Happy Ending, or pay $250 if fewer.",
         get: strip_club::patron_enabled,
         set: strip_club::set_patron_enabled,
     });
