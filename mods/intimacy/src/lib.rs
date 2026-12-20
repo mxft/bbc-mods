@@ -1296,7 +1296,7 @@ fn tick_frame() {
             keys.clear();
         }
         bootycall::tick_frame(false, false, false, false, false);
-        strip_club::tick_frame(false, false, active);
+        strip_club::tick_frame(false, false, active, false);
         escort::tick_frame(false, false, active, false);
         flirt::tick_frame(false, false, active);
         return;
@@ -1457,7 +1457,7 @@ fn tick_frame() {
         && keys.pressed(b'T' as i32);
     let pad_twerk_toggle =
         !active && !game_paused && pad.bind_pressed_ex(gamepad::BTN_LB, gamepad::BTN_DPAD_DOWN, 0);
-    strip_club::tick_frame(true, game_paused, active);
+    strip_club::tick_frame(true, game_paused, active, pad.pressed(gamepad::BTN_RB));
     escort::tick_frame(true, game_paused, active, kb_twerk_toggle || pad_twerk_toggle);
     flirt::tick_frame(true, game_paused, active);
 
@@ -2094,7 +2094,7 @@ fn register_switches() {
         group: "Intimacy",
         key: "intimacy.club_happy_ending",
         label: "Strip Club VIP Happy Ending (Jason)",
-        help: "During any native strip-club VIP private dance, when the game's encore prompt appears: tip the dancer 4+ times for a FREE VISF Happy Ending, or pay $250 if fewer.",
+        help: "Jack of Hearts upstairs: press RB to throw cash and unlock the $250 offer. Four separate RB presses make it free. Other clubs: accept at encore, free after four tips.",
         get: strip_club::patron_enabled,
         set: strip_club::set_patron_enabled,
     });

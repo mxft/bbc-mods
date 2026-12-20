@@ -347,7 +347,7 @@ struct ClubPatronState {
     last_wallet_check_ms: u64,
     last_candidate_seen_ms: u64,
     dance_started_ms: u64,
-    encore_window_open: bool,
+    offer_window_open: bool,
     offer_free: bool,
     last_status_log_ms: u64,
     last_visible_prompts: String,
@@ -367,6 +367,21 @@ struct ClubPatronState {
 }
 
 impl ClubPatronState {
+    fn at_jack_of_hearts(&self) -> bool {
+        self.venue_idx.is_some_and(|i| CLUB_VENUES[i].arch_key == JACK_OF_HEARTS_ARCH_KEY)
+    }
+
+    fn update_offer(&mut self, encore: bool, throw_pressed: bool) -> bool {
+        if self.at_jack_of_hearts() {
+            if throw_pressed && !self.pending_purchase && !self.pending_launch {
+                self.tip_count = (self.tip_count + 1).min(PATRON_TIPS_FOR_OFFER);
+            }
+            self.tip_count > 0
+        } else {
+            encore
+        }
+    }
+
     const fn new() -> Self {
         Self {
             dancer_ped: 0,
@@ -377,7 +392,7 @@ impl ClubPatronState {
             last_wallet_check_ms: 0,
             last_candidate_seen_ms: 0,
             dance_started_ms: 0,
-            encore_window_open: false,
+            offer_window_open: false,
             offer_free: false,
             last_status_log_ms: 0,
             last_visible_prompts: String::new(),
@@ -433,7 +448,7 @@ pub fn patron_private_dance_active() -> bool {
         .map(|ps| {
             ps.in_strip_club
                 && (ps.session_active
-                    || ps.encore_window_open
+                    || ps.offer_window_open
                     || ps.prompt_wanted
                     || ps.pending_purchase
                     || ps.pending_launch
@@ -455,6 +470,10 @@ fn patron_player_in_booth(spec: &ClubVipBoothSpec, ppos: Vec3) -> bool {
     let center = patron_booth_center(spec);
     let dz = ppos.z - center.z;
     ppos.dist_2d(center) <= PATRON_BOOTH_ZONE_RADIUS_M && (-1.15..=1.85).contains(&dz)
+}
+
+fn patron_in_joh_vip(ppos: Vec3) -> bool {
+    JACK_OF_HEARTS_VIP_BOOTHS.iter().any(|spec| patron_player_in_booth(spec, ppos))
 }
 
 fn patron_is_encore_prompt_text(text: &str) -> bool {
@@ -500,11 +519,11 @@ fn patron_select_launch_target(ppos: Vec3, player: usize, venue: Option<&ClubVen
     Some(PatronLaunchTarget { target, label: "Club Floor Fallback" })
 }
 
-fn patron_dancer_score(distance_m: f32, cz_hash: Option<u32>) -> Option<f32> {
+fn patron_dancer_score(distance_m: f32, cz_hash: Option<u32>, joh_vip: bool) -> Option<f32> {
     if !(0.25..=PATRON_DANCER_RANGE_M).contains(&distance_m) {
         return None;
     }
-    if cz_hash.is_none() && distance_m > PATRON_DANCER_CLOSE_RANGE_M {
+    if !joh_vip && cz_hash.is_none() && distance_m > PATRON_DANCER_CLOSE_RANGE_M {
         return None;
     }
     Some(distance_m - if cz_hash.is_some() { 0.25 } else { 0.0 })
@@ -534,7 +553,7 @@ fn patron_reset_session(ps: &mut ClubPatronState) {
     ps.last_wallet_cash = None;
     ps.last_wallet_check_ms = 0;
     ps.dance_started_ms = 0;
-    ps.encore_window_open = false;
+    ps.offer_window_open = false;
     ps.offer_free = false;
     ps.last_status_log_ms = 0;
     ps.prompt_wanted = false;
@@ -603,6 +622,10 @@ fn patron_monitor_tips(now_ms: u64) {
         if !ps.session_active || ps.scene_active || ps.pending_purchase || ps.pending_launch {
             return;
         }
+        // Jack of Hearts debits a whole cash stack, independent of individual throws.
+        if ps.at_jack_of_hearts() {
+            return;
+        }
         if now_ms.saturating_sub(ps.last_wallet_check_ms) < PATRON_WALLET_POLL_MS {
             return;
         }
@@ -656,7 +679,7 @@ unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
     let need_target = PATRON_STATE
         .lock()
         .map(|ps| {
-            ps.encore_window_open
+            ps.offer_window_open
                 && ps.launch_target.is_none()
                 && !ps.pending_purchase
                 && !ps.pending_launch
@@ -671,7 +694,7 @@ unsafe fn patron_pump_script_thread_locked(now_ms: u64) {
                     .and_then(|idx| CLUB_VENUES.get(idx));
                 let resolved = patron_select_launch_target(ppos, player, venue);
                 if let Ok(mut ps) = PATRON_STATE.lock() {
-                    if ps.encore_window_open
+                    if ps.offer_window_open
                         && !ps.pending_purchase
                         && !ps.pending_launch
                         && !ps.scene_active
@@ -825,6 +848,7 @@ fn tick_jason_patron_frame(
     game_foreground: bool,
     game_paused: bool,
     now: u64,
+    throw_pressed: bool,
 ) {
     // Launch a queued happy-ending scene once the script-thread pump has validated/deducted payment.
     let launch = {
@@ -913,11 +937,11 @@ fn tick_jason_patron_frame(
         return;
     }
 
-    let scan_due = PATRON_STATE
+    let scan_due = (throw_pressed && patron_in_joh_vip(ppos)) || PATRON_STATE
         .lock()
         .map(|ps| now.saturating_sub(ps.last_scan_ms) >= PATRON_SCAN_INTERVAL_MS)
         .unwrap_or(false);
-    let mut encore_toast = None;
+    let mut offer_toast = None;
     if scan_due {
         let encore_visible = PATRON_ENCORE_PROMPT_VISIBLE.load(Ordering::Acquire);
         let prompts_joined = PATRON_VISIBLE_PROMPT_TEXTS
@@ -926,10 +950,15 @@ fn tick_jason_patron_frame(
             .unwrap_or_default();
         let club_name = crate::flirt::detect_club_context(ppos);
         let venue_idx = patron_venue_index(club_name);
+        let joh = club_name == Some("Jack of Hearts");
+        let joh_vip = joh && patron_in_joh_vip(ppos);
         if let Ok(mut ps) = PATRON_STATE.lock() {
             ps.last_scan_ms = now;
             ps.in_strip_club = patron_is_strip_club_name(club_name);
-            if !ps.encore_window_open && !ps.pending_purchase {
+            if ps.session_active && ps.venue_idx != venue_idx && !ps.pending_purchase {
+                patron_reset_session(&mut ps);
+            }
+            if !ps.offer_window_open && !ps.pending_purchase {
                 ps.venue_idx = venue_idx;
             }
             if (club_name.is_some() || encore_visible)
@@ -945,7 +974,7 @@ fn tick_jason_patron_frame(
                     prompts_joined
                 );
             }
-            if now < ps.cooldown_until_ms {
+            if now < ps.cooldown_until_ms || (joh && !joh_vip) {
                 if ps.session_active
                     || ps.prompt_wanted
                     || ps.dancer_ped != 0
@@ -976,7 +1005,10 @@ fn tick_jason_patron_frame(
                     if closest_diag.is_none_or(|(_, _, cd, _, _)| d < cd) {
                         closest_diag = Some((ped, entity_handle(ped).unwrap_or(0), d, dz, cz_val));
                     }
-                    if let Some(score) = patron_dancer_score(d, cz) {
+                    if let Some(score) = patron_dancer_score(d, cz, joh_vip) {
+                        if joh_vip && ps.tip_count > 0 && ped != ps.dancer_ped {
+                            return;
+                        }
                         if best_dancer.is_none_or(|(_, _, bd, _, _)| d < bd) {
                             best_dancer = Some((ped, entity_handle(ped).unwrap_or(0), d, cz, score));
                         }
@@ -1002,35 +1034,21 @@ fn tick_jason_patron_frame(
                     } else {
                         ps.last_candidate_seen_ms = now;
                     }
-                    let offer_free_now = ps.tip_count >= PATRON_TIPS_FOR_OFFER;
-                    if encore_visible {
-                        if !ps.encore_window_open {
-                            ps.encore_window_open = true;
-                            ps.offer_free = offer_free_now;
-                            let venue = &CLUB_VENUES[ps.venue_idx.unwrap_or(0)];
-                            let price = patron_offer_price_usd(ps.tip_count, venue);
-                            encore_toast = Some((price, ps.tip_count));
-                            tracing::info!(
-                                "intimacy[club-patron]: native encore prompt visible club={:?} dancer={ped:#x} tips={}/{PATRON_TIPS_FOR_OFFER} offer={}",
-                                club_name,
-                                ps.tip_count,
-                                price
-                            );
-                        } else {
-                            ps.offer_free = offer_free_now;
-                        }
-                        ps.prompt_wanted = !ps.pending_purchase && !ps.pending_launch;
-                    } else if ps.encore_window_open {
-                        ps.encore_window_open = false;
-                        if !ps.pending_purchase && !ps.pending_launch {
-                            ps.prompt_wanted = false;
-                        }
+                    let open = ps.update_offer(encore_visible, throw_pressed);
+                    let free = ps.tip_count >= PATRON_TIPS_FOR_OFFER;
+                    if open && (!ps.offer_window_open || ps.offer_free != free) {
+                        let venue = &CLUB_VENUES[ps.venue_idx.unwrap_or(0)];
+                        let price = patron_offer_price_usd(ps.tip_count, venue);
+                        offer_toast = Some((price, ps.tip_count));
+                        PATRON_PROMPT_SHOWN.store(false, Ordering::Release);
                         tracing::info!(
-                            "intimacy[club-patron]: native encore prompt closed -> hiding Happy Ending offer"
+                            "intimacy[club-patron]: offer club={club_name:?} dancer={ped:#x} tips={} price={price} encore={encore_visible}",
+                            ps.tip_count
                         );
-                    } else if !ps.pending_purchase && !ps.pending_launch {
-                        ps.prompt_wanted = false;
                     }
+                    ps.offer_free = free;
+                    ps.offer_window_open = open;
+                    ps.prompt_wanted = open && !ps.pending_purchase && !ps.pending_launch;
                     if now.saturating_sub(ps.last_status_log_ms) >= 5_000 {
                         ps.last_status_log_ms = now;
                         tracing::info!(
@@ -1039,7 +1057,7 @@ fn tick_jason_patron_frame(
                             ps.tip_count,
                             PATRON_TIPS_FOR_OFFER,
                             encore_visible,
-                            ps.encore_window_open
+                            ps.offer_window_open
                         );
                     }
                 } else {
@@ -1086,7 +1104,7 @@ fn tick_jason_patron_frame(
             }
         }
     }
-    if let Some((price, tip_count)) = encore_toast {
+    if let Some((price, tip_count)) = offer_toast {
         let offer_free = price == 0;
         if offer_free {
             undress::request_toast(
@@ -1096,7 +1114,7 @@ fn tick_jason_patron_frame(
             );
         } else {
             undress::request_toast(
-                "DANCE FINISHED",
+                "VIP HAPPY ENDING",
                 &format!("She's offering you a VIP Happy Ending (+${price})."),
                 4.0,
             );
@@ -2697,7 +2715,7 @@ pub fn on_scene_stopped(user_exit: bool) {
 // Frame Tick (Called From `lib.rs::tick_frame` Before `escort::tick_frame`)
 // ============================================================================
 
-pub fn tick_frame(game_foreground: bool, game_paused: bool, scene_active: bool) {
+pub fn tick_frame(game_foreground: bool, game_paused: bool, scene_active: bool, throw_pressed: bool) {
     let now = crate::now_ms();
 
     let Some(player) = local_player_ped() else {
@@ -2736,7 +2754,7 @@ pub fn tick_frame(game_foreground: bool, game_paused: bool, scene_active: bool) 
         }
         if PATRON_ENABLED.load(Ordering::Relaxed) && crate::is_enabled() {
             if game_foreground && !game_paused {
-                tick_jason_patron_frame(player, ppos, in_veh, game_foreground, game_paused, now);
+                tick_jason_patron_frame(player, ppos, in_veh, game_foreground, game_paused, now, throw_pressed);
             } else if let Ok(mut ps) = PATRON_STATE.lock() {
                 ps.prompt_wanted = false;
                 drop(ps);
@@ -4905,6 +4923,29 @@ mod tests {
     }
 
     #[test]
+    fn joh_cash_throws_open_and_upgrade_offer_without_encore() {
+        use crate::gamepad::{PadState, BTN_RB};
+        let mut ps = ClubPatronState::new();
+        ps.venue_idx = patron_venue_index(Some("Jack of Hearts"));
+        assert!(patron_in_joh_vip(Vec3::new(-683.29, 1230.32, 6.65)));
+        assert!(!patron_in_joh_vip(Vec3::new(-683.29, 1230.32, 3.65)));
+        assert!(patron_dancer_score(1.95, None, true).is_some());
+        assert!(!ps.update_offer(true, false));
+        for n in 1..=4 {
+            assert!(ps.update_offer(false, PadState::from_masks(0, BTN_RB).pressed(BTN_RB)));
+            assert!(ps.update_offer(false, PadState::from_masks(BTN_RB, BTN_RB).pressed(BTN_RB)));
+            assert_eq!(ps.tip_count, n);
+            assert_eq!(patron_offer_price_usd(n, &CLUB_VENUES[0]), if n < 4 { 250 } else { 0 });
+        }
+        patron_reset_session(&mut ps);
+        assert!(!ps.update_offer(false, false));
+        ps.venue_idx = patron_venue_index(Some("Delights Cabaret"));
+        assert!(!ps.update_offer(false, true));
+        assert_eq!(ps.tip_count, 0);
+        assert!(ps.update_offer(true, false));
+    }
+
+    #[test]
     fn patron_happy_ending_detection_prefers_staff_dancers_and_booth_zones() {
         let joh = &CLUB_VENUES[0];
         assert_eq!(joh.upsell_bonus_usd, 250);
@@ -4933,11 +4974,11 @@ mod tests {
         assert!(!patron_player_in_booth(b1, c2));
         assert!(patron_player_in_booth(b1, Vec3::new(c1.x, c1.y, c1.z + 0.8)));
         assert!(!patron_player_in_booth(b1, Vec3::new(c1.x, c1.y, c1.z - 2.0)));
-        assert!(patron_dancer_score(2.4, Some(0xabc)).is_some());
-        assert!(patron_dancer_score(2.4, None).is_none());
-        assert!(patron_dancer_score(1.5, None).is_some());
-        assert!(patron_dancer_score(0.1, Some(1)).is_none());
-        assert!(patron_dancer_score(3.5, Some(1)).is_none());
+        assert!(patron_dancer_score(2.4, Some(0xabc), false).is_some());
+        assert!(patron_dancer_score(2.4, None, false).is_none());
+        assert!(patron_dancer_score(1.5, None, false).is_some());
+        assert!(patron_dancer_score(0.1, Some(1), false).is_none());
+        assert!(patron_dancer_score(3.5, Some(1), false).is_none());
         assert!(patron_is_encore_prompt_text("Encore"));
         assert!(patron_is_encore_prompt_text("Private Dance Encore"));
         assert!(patron_is_encore_prompt_text("[Y] ENCORE"));
