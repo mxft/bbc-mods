@@ -270,6 +270,7 @@ struct ClubPatronState {
     last_diag_cz: u32,
     last_diag_club: &'static str,
     last_diag_ms: u64,
+    in_strip_club: bool,
 }
 
 impl ClubPatronState {
@@ -298,6 +299,7 @@ impl ClubPatronState {
             last_diag_cz: 0,
             last_diag_club: "",
             last_diag_ms: 0,
+            in_strip_club: false,
         }
     }
 }
@@ -319,6 +321,26 @@ pub fn set_patron_enabled(on: bool) {
     if !on {
         patron_clear_prompt("patron switch off");
     }
+}
+
+fn patron_is_strip_club_name(name: Option<&str>) -> bool {
+    matches!(name, Some("Jack of Hearts" | "Delights Cabaret" | "Vice Strip Club"))
+}
+
+/// True while a strip-club private dance / encore offer / Happy Ending overlay is active.
+pub fn patron_private_dance_active() -> bool {
+    PATRON_STATE
+        .lock()
+        .map(|ps| {
+            ps.in_strip_club
+                && (ps.session_active
+                    || ps.encore_window_open
+                    || ps.prompt_wanted
+                    || ps.pending_purchase
+                    || ps.pending_launch
+                    || ps.scene_active)
+        })
+        .unwrap_or(false)
 }
 
 fn patron_booth_center(spec: &ClubVipBoothSpec) -> Vec3 {
@@ -807,6 +829,7 @@ fn tick_jason_patron_frame(
         let club_name = crate::flirt::detect_club_context(ppos);
         if let Ok(mut ps) = PATRON_STATE.lock() {
             ps.last_scan_ms = now;
+            ps.in_strip_club = patron_is_strip_club_name(club_name);
             if (club_name.is_some() || encore_visible)
                 && prompts_joined != ps.last_visible_prompts
                 && now.saturating_sub(ps.last_prompt_log_ms) >= 500
@@ -4580,5 +4603,10 @@ mod tests {
         assert!(patron_is_encore_prompt_text("[Y] ENCORE"));
         assert!(!patron_is_encore_prompt_text("Accept FREE Happy Ending"));
         assert!(!patron_is_encore_prompt_text("Flirt"));
+        assert!(patron_is_strip_club_name(Some("Jack of Hearts")));
+        assert!(patron_is_strip_club_name(Some("Delights Cabaret")));
+        assert!(patron_is_strip_club_name(Some("Vice Strip Club")));
+        assert!(!patron_is_strip_club_name(Some("NINE1NINE")));
+        assert!(!patron_is_strip_club_name(None));
     }
 }

@@ -467,6 +467,7 @@ pub fn tick_frame(foreground: bool, game_paused: bool, scene_active: bool) {
         return;
     }
 
+    let patron_private_dance_busy = crate::strip_club::patron_private_dance_active();
     let Ok(mut st) = STATE.try_lock() else { return };
 
     // Always consume any pending native flirt modal choice first so it never lingers.
@@ -503,7 +504,8 @@ pub fn tick_frame(foreground: bool, game_paused: bool, scene_active: bool) {
         && !is_ped_dead_or_dying(player)
         && ped_current_vehicle(player).is_none()
         && !is_cellphone_active()
-        && !companion_busy;
+        && !companion_busy
+        && !patron_private_dance_busy;
 
     if !eligible_now {
         if st.phase != FlirtPhase::Idle || st.prompt_visible {
