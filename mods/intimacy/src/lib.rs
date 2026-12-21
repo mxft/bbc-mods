@@ -40,6 +40,7 @@ mod rva;
 mod skeleton;
 mod strip_club;
 mod undress;
+mod vip_cash;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -1296,7 +1297,7 @@ fn tick_frame() {
             keys.clear();
         }
         bootycall::tick_frame(false, false, false, false, false);
-        strip_club::tick_frame(false, false, active, false);
+        strip_club::tick_frame(false, false, active, Default::default());
         escort::tick_frame(false, false, active, false);
         flirt::tick_frame(false, false, active);
         return;
@@ -1457,7 +1458,12 @@ fn tick_frame() {
         && keys.pressed(b'T' as i32);
     let pad_twerk_toggle =
         !active && !game_paused && pad.bind_pressed_ex(gamepad::BTN_LB, gamepad::BTN_DPAD_DOWN, 0);
-    strip_club::tick_frame(true, game_paused, active, pad.pressed(gamepad::BTN_RB));
+    let vip_input = strip_club::PatronInput {
+        accept_pressed: pad.pressed(gamepad::BTN_X) || keys.pressed(b'G' as i32),
+        accept_held: (pad.held(gamepad::BTN_X) || keys.held(b'G' as i32))
+            && !pad.any_held(gamepad::BTN_LB | gamepad::BTN_RB | gamepad::BTN_B),
+    };
+    strip_club::tick_frame(true, game_paused, active, vip_input);
     escort::tick_frame(true, game_paused, active, kb_twerk_toggle || pad_twerk_toggle);
     flirt::tick_frame(true, game_paused, active);
 
@@ -2094,7 +2100,7 @@ fn register_switches() {
         group: "Intimacy",
         key: "intimacy.club_happy_ending",
         label: "Strip Club VIP Happy Ending (Jason)",
-        help: "Jack of Hearts upstairs: press RB to throw cash and unlock the $250 offer. Four separate RB presses make it free. Other clubs: accept at encore, free after four tips.",
+        help: "Jack of Hearts upstairs: reduce the cash stack to $250 or less, then hold X or G for a free offer. Other clubs: accept at encore, free after four tips.",
         get: strip_club::patron_enabled,
         set: strip_club::set_patron_enabled,
     });
