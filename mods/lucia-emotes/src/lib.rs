@@ -47,6 +47,7 @@ static START_TIME: OnceLock<Instant> = OnceLock::new();
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static ORIG_UNLOCK: AtomicUsize = AtomicUsize::new(0);
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static WAITING_FOR_HANDLER: AtomicBool = AtomicBool::new(false);
 static LAST_CLOCK_MS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -189,6 +190,7 @@ unsafe fn stop_active_emote_locked(ped: Option<usize>) {
         let Ok(mut g) = ACTIVE_EMOTE.lock() else {
             return;
         };
+        WAITING_FOR_HANDLER.store(false, Ordering::Release);
         std::mem::replace(&mut *g, ActiveEmote::None)
     };
     face::set_active(false, 0);
@@ -341,8 +343,17 @@ unsafe fn pump_native_stream_locked(ped: usize, now: u64) {
             return;
         };
         if !unsafe { has_current_script_handler_locked() } {
+            if now.saturating_sub(req.requested_ms) >= 2_500 {
+                sdk::log(&format!("lucia_emotes: no script handler for '{}' - cancelled", req.label));
+                *g = ActiveEmote::None;
+                WAITING_FOR_HANDLER.store(false, Ordering::Release);
+                face::set_active(false, 0);
+            } else {
+                WAITING_FOR_HANDLER.store(true, Ordering::Release);
+            }
             return;
         }
+        WAITING_FOR_HANDLER.store(false, Ordering::Release);
         let mut advance = false;
         let mut dispatched_ok = false;
         if !req.dict_requested {
@@ -356,6 +367,7 @@ unsafe fn pump_native_stream_locked(ped: usize, now: u64) {
                 unsafe { request_anim_dict_locked(req.dict_hash) };
                 req.dict_requested = true;
                 req.requested_ms = now;
+                sdk::log(&format!("lucia_emotes: requested anim dict '{}'", req.dict_name));
             }
         } else if unsafe { has_anim_dict_loaded_locked(req.dict_hash) } {
             let clip_ptr = unsafe { get_anim_clip_locked(req.dict_hash, req.clip_hash) };
@@ -378,6 +390,9 @@ unsafe fn pump_native_stream_locked(ped: usize, now: u64) {
                         req.label, req.dict_name, req.clip_name
                     ));
                     dispatched_ok = true;
+                } else if now.saturating_sub(req.requested_ms) >= 2_500 {
+                    sdk::log(&format!("lucia_emotes: failed to dispatch '{}' - skipping", req.label));
+                    advance = true;
                 }
             }
         } else if now.saturating_sub(req.requested_ms) >= 2_500 {
@@ -426,6 +441,33 @@ unsafe fn pump_native_stream_locked(ped: usize, now: u64) {
     }
 }
 
+#[test]
+fn pending_native_retries_without_handler_until_cancel_or_timeout() {
+    assert_eq!(base(), 0);
+    unsafe {
+        start_pick_locked(0, 1, 6, 100);
+        pump_native_stream_locked(0, 101);
+        assert!(WAITING_FOR_HANDLER.load(Ordering::Acquire));
+        stop_active_emote_locked(None);
+        assert!(!WAITING_FOR_HANDLER.load(Ordering::Acquire));
+
+        start_pick_locked(0, 0, 1, 200);
+        pump_native_stream_locked(0, 201);
+        assert!(is_slot_currently_playing(0));
+        pump_native_stream_locked(0, 2700);
+        assert!(!WAITING_FOR_HANDLER.load(Ordering::Acquire));
+        assert!(!is_slot_currently_playing(0));
+    }
+}
+
+fn eligible_for_emote(p: usize) -> bool {
+    config::enabled()
+        && is_playable_female_ped(p)
+        && !is_ped_dead_or_dying(p)
+        && ped_current_vehicle(p).is_none()
+        && !is_blocking_ui_open()
+}
+
 unsafe fn tick_script_thread_locked(now: u64) {
     // Always advance solo `.panim` animation clock smoothly.
     let prev_clock = LAST_CLOCK_MS.swap(now, Ordering::Relaxed);
@@ -437,13 +479,7 @@ unsafe fn tick_script_thread_locked(now: u64) {
     wheel::tick_safety_locked(now);
 
     let player = local_player_ped();
-    let eligible_ped = player.filter(|&p| {
-        config::enabled()
-            && is_playable_female_ped(p)
-            && !is_ped_dead_or_dying(p)
-            && ped_current_vehicle(p).is_none()
-            && !is_blocking_ui_open()
-    });
+    let eligible_ped = player.filter(|&p| eligible_for_emote(p));
 
     wheel::set_can_open(eligible_ped.is_some());
 
@@ -465,7 +501,6 @@ unsafe fn tick_script_thread_locked(now: u64) {
         unsafe { start_pick_locked(ped, slot, var_idx, now) };
     }
 
-    // Stream & dispatch pending native `anim.rpf` clip.
     unsafe { pump_native_stream_locked(ped, now) };
 
     // Read current active emote metadata for native `CUiPrompt` HUD & move-to-cancel.
@@ -545,11 +580,11 @@ extern "win64" fn hook_unlock(lock_ptr: usize) {
 
         let now = now_ms();
         let prev = LAST_TICK_MS.load(Ordering::Relaxed);
-        if now.saturating_sub(prev) >= 16
+        let full_tick = now.saturating_sub(prev) >= 16
             && LAST_TICK_MS
                 .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
+                .is_ok();
+        if full_tick || WAITING_FOR_HANDLER.load(Ordering::Acquire) {
             let entered = IN_TICK.with(|c| {
                 if c.get() {
                     false
@@ -559,7 +594,16 @@ extern "win64" fn hook_unlock(lock_ptr: usize) {
                 }
             });
             if entered {
-                unsafe { tick_script_thread_locked(now) };
+                if full_tick {
+                    unsafe { tick_script_thread_locked(now) };
+                } else if unsafe { has_current_script_handler_locked() } {
+                    // The first unlock of a frame can lack a script handler. Retry only streaming.
+                    if let Some(ped) = local_player_ped().filter(|&p| eligible_for_emote(p)) {
+                        unsafe { pump_native_stream_locked(ped, now) };
+                    } else {
+                        WAITING_FOR_HANDLER.store(false, Ordering::Release);
+                    }
+                }
                 IN_TICK.with(|c| c.set(false));
             }
         }
